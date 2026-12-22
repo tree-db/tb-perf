@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -117,8 +118,37 @@ func (c *pgConn) startup(user, db string) error {
 	}
 }
 
-func parsePGError(body []byte) string {
-	var msg string
+type pgError struct {
+	Code    string
+	Message string
+}
+
+func (e *pgError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("pg error (%s): %s", e.Code, e.Message)
+	}
+	return fmt.Sprintf("pg error: %s", e.Message)
+}
+
+func isConflict40001(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *pgError
+	if errors.As(err, &pe) {
+		if pe.Code == "40001" {
+			return true
+		}
+		if pe.Code != "" {
+			return false
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "40001") || strings.Contains(msg, "serialization failure") || strings.Contains(msg, "could not serialize")
+}
+
+func parsePGError(body []byte) *pgError {
+	pe := &pgError{}
 	i := 0
 	for i < len(body) && body[i] != 0 {
 		t := body[i]
@@ -128,15 +158,18 @@ func parsePGError(body []byte) string {
 			end++
 		}
 		val := string(body[i:end])
-		if t == 'M' {
-			msg = val
+		switch t {
+		case 'C':
+			pe.Code = val
+		case 'M':
+			pe.Message = val
 		}
 		i = end + 1
 	}
-	if msg == "" {
-		return string(body)
+	if pe.Message == "" {
+		pe.Message = string(body)
 	}
-	return msg
+	return pe
 }
 
 func (c *pgConn) query(sql string) ([][]string, error) {
@@ -184,7 +217,7 @@ func (c *pgConn) query(sql string) ([][]string, error) {
 			rows = append(rows, row)
 		case 'E':
 			if firstErr == nil {
-				firstErr = fmt.Errorf("pg error: %s", parsePGError(body))
+				firstErr = parsePGError(body)
 			}
 		case 'Z':
 			return rows, firstErr
@@ -301,27 +334,55 @@ func percentile(sorted []uint64, p float64) uint64 {
 	return sorted[idx]
 }
 
+type LatencyStats struct {
+	Count  int    `json:"count"`
+	P50US  uint64 `json:"p50_us"`
+	P95US  uint64 `json:"p95_us"`
+	P99US  uint64 `json:"p99_us"`
+	P999US uint64 `json:"p999_us"`
+}
+
+func computeLatencyStats(samples []uint64) LatencyStats {
+	if len(samples) == 0 {
+		return LatencyStats{}
+	}
+	slices.Sort(samples)
+	return LatencyStats{
+		Count:  len(samples),
+		P50US:  percentile(samples, 50),
+		P95US:  percentile(samples, 95),
+		P99US:  percentile(samples, 99),
+		P999US: percentile(samples, 99.9),
+	}
+}
+
 type Result struct {
-	Label              string  `json:"label"`
-	Addr               string  `json:"addr"`
-	Concurrency        int     `json:"concurrency"`
-	NumAccounts        uint64  `json:"num_accounts"`
-	Zipf               float64 `json:"zipf"`
-	WarmupSecs         int     `json:"warmup_secs"`
-	TestSecs           int     `json:"test_secs"`
-	TPS                float64 `json:"tps"`
-	Completed          uint64  `json:"completed"`
-	Rejected           uint64  `json:"rejected"`
-	Failed             uint64  `json:"failed"`
-	LatencyP50US       uint64  `json:"latency_p50_us"`
-	LatencyP95US       uint64  `json:"latency_p95_us"`
-	LatencyP99US       uint64  `json:"latency_p99_us"`
-	LatencyP999US      uint64  `json:"latency_p999_us"`
-	BalanceVerified    bool    `json:"balance_verified"`
-	ObservedBalanceSum int64   `json:"observed_balance_sum"`
-	ExpectedBalanceSum int64   `json:"expected_balance_sum"`
-	FirstError         string  `json:"first_error,omitempty"`
-	AmbiguousCommits   uint64  `json:"ambiguous_commits,omitempty"`
+	Label              string       `json:"label"`
+	Addr               string       `json:"addr"`
+	Concurrency        int          `json:"concurrency"`
+	NumAccounts        uint64       `json:"num_accounts"`
+	Zipf               float64      `json:"zipf"`
+	WarmupSecs         int          `json:"warmup_secs"`
+	TestSecs           int          `json:"test_secs"`
+	TPS                float64      `json:"tps"`
+	Completed          uint64       `json:"completed"`
+	Rejected           uint64       `json:"rejected"`
+	RejectedPct        float64      `json:"rejected_pct"`
+	Failed             uint64       `json:"failed"`
+	Conflict40001      uint64       `json:"conflict_40001"`
+	OtherFailed        uint64       `json:"other_failed"`
+	LatencyP50US       uint64       `json:"latency_p50_us"`
+	LatencyP95US       uint64       `json:"latency_p95_us"`
+	LatencyP99US       uint64       `json:"latency_p99_us"`
+	LatencyP999US      uint64       `json:"latency_p999_us"`
+	LatencyCommitted   LatencyStats `json:"latency_committed"`
+	LatencyRejected    LatencyStats `json:"latency_rejected"`
+	LatencyFailed      LatencyStats `json:"latency_failed"`
+	BalanceVerified    bool         `json:"balance_verified"`
+	ObservedBalanceSum int64        `json:"observed_balance_sum"`
+	ExpectedBalanceSum int64        `json:"expected_balance_sum"`
+	FirstError         string       `json:"first_error,omitempty"`
+	AmbiguousCommits   uint64       `json:"ambiguous_commits,omitempty"`
 }
 
 func main() {
@@ -424,7 +485,7 @@ func main() {
 	}
 
 	var stop, measure atomic.Bool
-	var completed, rejected, failed, ambiguousCommits atomic.Uint64
+	var completed, rejected, failed, conflict40001, otherFailed, ambiguousCommits atomic.Uint64
 	var firstErrMu sync.Mutex
 	var firstErr string
 	recordErr := func(err error) {
@@ -435,7 +496,9 @@ func main() {
 		firstErrMu.Unlock()
 	}
 
-	latPerWorker := make([][]uint64, *concurrency)
+	latCompPerWorker := make([][]uint64, *concurrency)
+	latRejPerWorker := make([][]uint64, *concurrency)
+	latFailPerWorker := make([][]uint64, *concurrency)
 	connsMu := sync.Mutex{}
 	activeConns := make([]*pgConn, *concurrency)
 	readyCh := make(chan error, *concurrency)
@@ -471,7 +534,25 @@ func main() {
 
 			r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
 			span := *maxAmount - *minAmount + 1
-			localLat := make([]uint64, 0, 8192)
+			localLatComp := make([]uint64, 0, 8192)
+			localLatRej := make([]uint64, 0, 256)
+			localLatFail := make([]uint64, 0, 256)
+			recordFailure := func(err error, t0 time.Time) {
+				if err != nil {
+					recordErr(err)
+				}
+				if measure.Load() {
+					failed.Add(1)
+					if isConflict40001(err) {
+						conflict40001.Add(1)
+					} else {
+						otherFailed.Add(1)
+					}
+					if !t0.IsZero() {
+						localLatFail = append(localLatFail, uint64(time.Since(t0).Microseconds()))
+					}
+				}
+			}
 
 			rollbackOrReconnect := func() {
 				if c == nil || c.broken {
@@ -501,10 +582,7 @@ func main() {
 				if c == nil || c.broken {
 					nc, derr := dialPG(*addr, *user, *db)
 					if derr != nil {
-						recordErr(derr)
-						if measure.Load() {
-							failed.Add(1)
-						}
+						recordFailure(derr, time.Time{})
 						continue
 					}
 					c = nc
@@ -528,33 +606,20 @@ func main() {
 				_, err := c.query("BEGIN")
 				if err != nil {
 					rollbackOrReconnect()
-					recordErr(err)
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(err, t0)
 					continue
 				}
 
 				r1, err1 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", first))
 				if err1 != nil || len(r1) == 0 {
 					rollbackOrReconnect()
-					if err1 != nil {
-						recordErr(err1)
-					}
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(err1, t0)
 					continue
 				}
 				r2, err2 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", second))
 				if err2 != nil || len(r2) == 0 {
 					rollbackOrReconnect()
-					if err2 != nil {
-						recordErr(err2)
-					}
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(err2, t0)
 					continue
 				}
 
@@ -570,56 +635,48 @@ func main() {
 					latUS := uint64(time.Since(t0).Microseconds())
 					if measure.Load() {
 						rejected.Add(1)
-						localLat = append(localLat, latUS)
+						localLatRej = append(localLatRej, latUS)
 					}
 					continue
 				}
 
 				if _, u1 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance - %d WHERE id = %d", amt, src)); u1 != nil {
 					rollbackOrReconnect()
-					recordErr(u1)
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(u1, t0)
 					continue
 				}
 				if _, u2 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance + %d WHERE id = %d", amt, dst)); u2 != nil {
 					rollbackOrReconnect()
-					recordErr(u2)
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(u2, t0)
 					continue
 				}
 				if _, i1 := c.query(fmt.Sprintf("INSERT INTO transfers (source_id, dest_id, amount) VALUES (%d, %d, %d)", src, dst, amt)); i1 != nil {
 					rollbackOrReconnect()
-					recordErr(i1)
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(i1, t0)
 					continue
 				}
 
 				if _, err := c.query("COMMIT"); err != nil {
+					var recErr error
 					if c.broken {
 						ambiguousCommits.Add(1)
-						recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
+						recErr = fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err)
 					} else {
-						recordErr(err)
+						recErr = err
 					}
 					rollbackOrReconnect()
-					if measure.Load() {
-						failed.Add(1)
-					}
+					recordFailure(recErr, t0)
 					continue
 				}
 				latUS := uint64(time.Since(t0).Microseconds())
 				if measure.Load() {
 					completed.Add(1)
-					localLat = append(localLat, latUS)
+					localLatComp = append(localLatComp, latUS)
 				}
 			}
-			latPerWorker[workerID] = localLat
+			latCompPerWorker[workerID] = localLatComp
+			latRejPerWorker[workerID] = localLatRej
+			latFailPerWorker[workerID] = localLatFail
 		}(w)
 	}
 
@@ -662,11 +719,23 @@ func main() {
 		<-doneCh
 	}
 
-	var lats []uint64
-	for _, l := range latPerWorker {
-		lats = append(lats, l...)
+	var latsComp, latsRej, latsFail []uint64
+	for _, l := range latCompPerWorker {
+		latsComp = append(latsComp, l...)
 	}
+	for _, l := range latRejPerWorker {
+		latsRej = append(latsRej, l...)
+	}
+	for _, l := range latFailPerWorker {
+		latsFail = append(latsFail, l...)
+	}
+	lats := make([]uint64, 0, len(latsComp)+len(latsRej))
+	lats = append(lats, latsComp...)
+	lats = append(lats, latsRej...)
 	slices.Sort(lats)
+	compStats := computeLatencyStats(latsComp)
+	rejStats := computeLatencyStats(latsRej)
+	failStats := computeLatencyStats(latsFail)
 
 	// Verify aggregate balance sum (requires a single non-NULL parseable row).
 	expected := int64(*numAccounts) * *initialBalance
@@ -698,6 +767,12 @@ func main() {
 	comp := completed.Load()
 	rej := rejected.Load()
 	fail := failed.Load()
+	c40001 := conflict40001.Load()
+	otherFail := otherFailed.Load()
+	var rejPct float64
+	if comp+rej > 0 {
+		rejPct = float64(rej) / float64(comp+rej) * 100.0
+	}
 	tps := float64(comp+rej) / float64(*testSecs)
 	res := Result{
 		Label:              *label,
@@ -710,11 +785,17 @@ func main() {
 		TPS:                tps,
 		Completed:          comp,
 		Rejected:           rej,
+		RejectedPct:        rejPct,
 		Failed:             fail,
+		Conflict40001:      c40001,
+		OtherFailed:        otherFail,
 		LatencyP50US:       percentile(lats, 50),
 		LatencyP95US:       percentile(lats, 95),
 		LatencyP99US:       percentile(lats, 99),
 		LatencyP999US:      percentile(lats, 99.9),
+		LatencyCommitted:   compStats,
+		LatencyRejected:    rejStats,
+		LatencyFailed:      failStats,
 		BalanceVerified:    balanceOK,
 		ObservedBalanceSum: observed,
 		ExpectedBalanceSum: expected,
@@ -722,9 +803,10 @@ func main() {
 		AmbiguousCommits:   ambiguousCommits.Load(),
 	}
 
-	fmt.Printf("[%s c=%d] %.1f TPS | completed=%d rejected=%d failed=%d ambiguous_commits=%d | p50=%dus p95=%dus p99=%dus p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
-		res.Label, res.Concurrency, res.TPS, res.Completed, res.Rejected, res.Failed, res.AmbiguousCommits,
+	fmt.Printf("[%s c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d other=%d) ambiguous_commits=%d | p50=%dus p95=%dus p99=%dus p999=%dus | comp_p50=%dus rej_p50=%dus fail_p50=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+		res.Label, res.Concurrency, res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPct, res.Failed, res.Conflict40001, res.OtherFailed, res.AmbiguousCommits,
 		res.LatencyP50US, res.LatencyP95US, res.LatencyP99US, res.LatencyP999US,
+		res.LatencyCommitted.P50US, res.LatencyRejected.P50US, res.LatencyFailed.P50US,
 		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum)
 	if res.FirstError != "" {
 		fmt.Printf("  first_error: %s\n", res.FirstError)
