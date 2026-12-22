@@ -177,23 +177,35 @@ func encodeTransferVal(buf []byte, src, dst uint64, amount int64, ts int64) []by
 	return buf[:32]
 }
 
-func openTreeDB(dir, mode string) (*treedb.DB, error) {
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
+func openTreeDB(parentDir, mode string) (*treedb.DB, string, error) {
 	var opts treedb.Options
 	switch mode {
 	case "durable_single", "durable_batched":
-		opts = treedb.OptionsFor(treedb.ProfileCommandWALDurable, dir)
+		// Profile assigned after creating unique directory.
 	case "relaxed_batched", "relaxed_single":
-		opts = treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, dir)
+		// Profile assigned after creating unique directory.
 	default:
-		return nil, fmt.Errorf("unknown mode: %s", mode)
+		return nil, "", fmt.Errorf("unknown mode: %s", mode)
 	}
-	return treedb.Open(opts)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return nil, "", err
+	}
+	runDir, err := os.MkdirTemp(parentDir, "run-*")
+	if err != nil {
+		return nil, "", err
+	}
+	switch mode {
+	case "durable_single", "durable_batched":
+		opts = treedb.OptionsFor(treedb.ProfileCommandWALDurable, runDir)
+	case "relaxed_batched", "relaxed_single":
+		opts = treedb.OptionsFor(treedb.ProfileCommandWALRelaxed, runDir)
+	}
+	db, err := treedb.Open(opts)
+	if err != nil {
+		_ = os.RemoveAll(runDir)
+		return nil, "", err
+	}
+	return db, runDir, nil
 }
 
 func initAccounts(db *treedb.DB, numAccounts uint64, initialBalance int64) error {
@@ -542,8 +554,6 @@ func runBatchedMode(
 
 				newSrc := srcBal - r.amount
 				newDst := dstBal + r.amount
-				touched[r.source] = newSrc
-				touched[r.dest] = newDst
 				nextTXID++
 				var tkLocal [9]byte
 				var tvLocal [32]byte
@@ -551,6 +561,8 @@ func runBatchedMode(
 					statuses = append(statuses, statusFailed)
 					continue
 				}
+				touched[r.source] = newSrc
+				touched[r.dest] = newDst
 				dirty = true
 				statuses = append(statuses, statusSuccess)
 			}
@@ -665,6 +677,31 @@ func main() {
 	output := flag.String("output", "", "Optional JSON output path")
 	flag.Parse()
 
+	if *concurrency <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -concurrency %d: must be >= 1\n", *concurrency)
+		os.Exit(1)
+	}
+	if *numAccounts < 2 {
+		fmt.Fprintf(os.Stderr, "invalid -num-accounts %d: must be >= 2\n", *numAccounts)
+		os.Exit(1)
+	}
+	if *testSecs <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -test-secs %d: must be >= 1\n", *testSecs)
+		os.Exit(1)
+	}
+	if *warmupSecs < 0 {
+		fmt.Fprintf(os.Stderr, "invalid -warmup-secs %d: must be >= 0\n", *warmupSecs)
+		os.Exit(1)
+	}
+	if *minAmount <= 0 || *maxAmount < *minAmount || *maxAmount-*minAmount == math.MaxInt64 {
+		fmt.Fprintf(os.Stderr, "invalid amount range [%d, %d]: require 0 < min <= max and max-min < MaxInt64\n", *minAmount, *maxAmount)
+		os.Exit(1)
+	}
+	if *zipfExp < 0 || math.IsNaN(*zipfExp) || math.IsInf(*zipfExp, 0) {
+		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipfExp)
+		os.Exit(1)
+	}
+
 	sampler := newZipfSampler(*numAccounts, *zipfExp)
 	warmupDur := time.Duration(*warmupSecs) * time.Second
 	testDur := time.Duration(*testSecs) * time.Second
@@ -695,14 +732,14 @@ func main() {
 	var sumCompleted, sumRejected, sumFailed uint64
 
 	for runID := 1; runID <= *runs; runID++ {
-		runDir := fmt.Sprintf("%s-run%d", *dir, runID)
-		db, err := openTreeDB(runDir, *mode)
+		db, runDir, err := openTreeDB(*dir, *mode)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "openTreeDB failed: %v\n", err)
 			os.Exit(1)
 		}
 		if err := initAccounts(db, *numAccounts, *initialBalance); err != nil {
 			_ = db.Close()
+			_ = os.RemoveAll(runDir)
 			fmt.Fprintf(os.Stderr, "initAccounts failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -719,6 +756,7 @@ func main() {
 		elapsed := time.Since(t0).Seconds()
 		if err != nil {
 			_ = db.Close()
+			_ = os.RemoveAll(runDir)
 			fmt.Fprintf(os.Stderr, "workload failed: %v\n", err)
 			os.Exit(1)
 		}

@@ -64,6 +64,8 @@ func (c *pgConn) readMsg() (byte, []byte, error) {
 }
 
 func (c *pgConn) startup(user, db string) error {
+	_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
 	var payload []byte
 	var ver [4]byte
 	binary.BigEndian.PutUint32(ver[:], 196608) // v3.0
@@ -127,6 +129,8 @@ func parsePGError(body []byte) string {
 }
 
 func (c *pgConn) query(sql string) ([][]string, error) {
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
 	length := uint32(4 + len(sql) + 1)
 	buf := make([]byte, 1+length)
 	buf[0] = 'Q'
@@ -275,8 +279,34 @@ func main() {
 	warmupSecs := flag.Int("warmup-secs", 5, "Warmup seconds")
 	testSecs := flag.Int("test-secs", 10, "Measurement seconds")
 	initSchema := flag.Bool("init", true, "Create schema and seed accounts")
+	resetSchema := flag.Bool("reset", false, "Allow dropping existing accounts/transfers tables during -init")
 	output := flag.String("output", "", "JSON output path")
 	flag.Parse()
+
+	if *concurrency <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -concurrency %d: must be >= 1\n", *concurrency)
+		os.Exit(1)
+	}
+	if *numAccounts < 2 {
+		fmt.Fprintf(os.Stderr, "invalid -num-accounts %d: must be >= 2\n", *numAccounts)
+		os.Exit(1)
+	}
+	if *testSecs <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -test-secs %d: must be >= 1\n", *testSecs)
+		os.Exit(1)
+	}
+	if *warmupSecs < 0 {
+		fmt.Fprintf(os.Stderr, "invalid -warmup-secs %d: must be >= 0\n", *warmupSecs)
+		os.Exit(1)
+	}
+	if *minAmount <= 0 || *maxAmount < *minAmount || *maxAmount-*minAmount == math.MaxInt64 {
+		fmt.Fprintf(os.Stderr, "invalid amount range [%d, %d]: require 0 < min <= max and max-min < MaxInt64\n", *minAmount, *maxAmount)
+		os.Exit(1)
+	}
+	if *zipf < 0 || math.IsNaN(*zipf) || math.IsInf(*zipf, 0) {
+		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipf)
+		os.Exit(1)
+	}
 
 	if *initSchema {
 		c, err := dialPG(*addr, *user, *db)
@@ -284,14 +314,26 @@ func main() {
 			fmt.Fprintf(os.Stderr, "dial init failed: %v\n", err)
 			os.Exit(1)
 		}
-		_, _ = c.query("DROP TABLE IF EXISTS transfers")
-		_, _ = c.query("DROP TABLE IF EXISTS accounts")
+		if *resetSchema {
+			if _, err := c.query("DROP TABLE IF EXISTS transfers"); err != nil {
+				c.close()
+				fmt.Fprintf(os.Stderr, "drop transfers failed: %v\n", err)
+				os.Exit(1)
+			}
+			if _, err := c.query("DROP TABLE IF EXISTS accounts"); err != nil {
+				c.close()
+				fmt.Fprintf(os.Stderr, "drop accounts failed: %v\n", err)
+				os.Exit(1)
+			}
+		}
 		if _, err := c.query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0)"); err != nil {
-			fmt.Fprintf(os.Stderr, "create accounts failed: %v\n", err)
+			c.close()
+			fmt.Fprintf(os.Stderr, "create accounts failed (pass -reset to drop existing tables): %v\n", err)
 			os.Exit(1)
 		}
 		if _, err := c.query("CREATE TABLE transfers (id BIGSERIAL PRIMARY KEY, source_id BIGINT NOT NULL, dest_id BIGINT NOT NULL, amount BIGINT NOT NULL)"); err != nil {
-			fmt.Fprintf(os.Stderr, "create transfers failed: %v\n", err)
+			c.close()
+			fmt.Fprintf(os.Stderr, "create transfers failed (pass -reset to drop existing tables): %v\n", err)
 			os.Exit(1)
 		}
 		const chunk = 500
@@ -327,6 +369,10 @@ func main() {
 	}
 
 	latPerWorker := make([][]uint64, *concurrency)
+	connsMu := sync.Mutex{}
+	activeConns := make([]*pgConn, *concurrency)
+	readyCh := make(chan error, *concurrency)
+	startCh := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(*concurrency)
 
@@ -336,10 +382,23 @@ func main() {
 			c, err := dialPG(*addr, *user, *db)
 			if err != nil {
 				recordErr(err)
-				failed.Add(1)
+				readyCh <- fmt.Errorf("worker %d connect failed: %w", workerID, err)
 				return
 			}
-			defer c.close()
+			connsMu.Lock()
+			activeConns[workerID] = c
+			connsMu.Unlock()
+			defer func() {
+				connsMu.Lock()
+				activeConns[workerID] = nil
+				connsMu.Unlock()
+				c.close()
+			}()
+			readyCh <- nil
+			<-startCh
+			if stop.Load() {
+				return
+			}
 
 			r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
 			span := *maxAmount - *minAmount + 1
@@ -432,11 +491,42 @@ func main() {
 		}(w)
 	}
 
+	var startupErr error
+	for i := 0; i < *concurrency; i++ {
+		if err := <-readyCh; err != nil && startupErr == nil {
+			startupErr = err
+		}
+	}
+	if startupErr != nil {
+		stop.Store(true)
+		close(startCh)
+		wg.Wait()
+		fmt.Fprintf(os.Stderr, "startup aborted: %v\n", startupErr)
+		os.Exit(1)
+	}
+	close(startCh)
+
 	time.Sleep(time.Duration(*warmupSecs) * time.Second)
 	measure.Store(true)
 	time.Sleep(time.Duration(*testSecs) * time.Second)
 	stop.Store(true)
-	wg.Wait()
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		connsMu.Lock()
+		for _, c := range activeConns {
+			if c != nil {
+				_ = c.conn.Close()
+			}
+		}
+		connsMu.Unlock()
+		<-doneCh
+	}
 
 	var lats []uint64
 	for _, l := range latPerWorker {
@@ -444,20 +534,31 @@ func main() {
 	}
 	slices.Sort(lats)
 
-	// Verify balance sum
+	// Verify aggregate balance sum (requires a single non-NULL parseable row).
 	expected := int64(*numAccounts) * *initialBalance
 	var observed int64
+	balanceOK := false
 	vc, err := dialPG(*addr, *user, *db)
-	if err == nil {
-		rows, qerr := vc.query("SELECT SUM(balance) FROM accounts")
-		if qerr == nil && len(rows) > 0 && len(rows[0]) > 0 {
-			observed, _ = strconv.ParseInt(strings.TrimSpace(rows[0][0]), 10, 64)
-		} else if qerr != nil {
-			recordErr(qerr)
-		}
-		vc.close()
+	if err != nil {
+		recordErr(fmt.Errorf("balance verify dial failed: %w", err))
 	} else {
-		recordErr(err)
+		rows, qerr := vc.query("SELECT SUM(balance) FROM accounts")
+		vc.close()
+		if qerr != nil {
+			recordErr(fmt.Errorf("balance verify query failed: %w", qerr))
+		} else if len(rows) != 1 || len(rows[0]) != 1 {
+			recordErr(fmt.Errorf("balance verify returned unexpected shape: %d rows", len(rows)))
+		} else {
+			raw := strings.TrimSpace(rows[0][0])
+			if raw == "" || strings.EqualFold(raw, "null") {
+				recordErr(fmt.Errorf("balance verify returned NULL/empty sum"))
+			} else if parsed, perr := strconv.ParseInt(raw, 10, 64); perr != nil {
+				recordErr(fmt.Errorf("balance verify parse %q failed: %w", raw, perr))
+			} else {
+				observed = parsed
+				balanceOK = observed == expected
+			}
+		}
 	}
 
 	comp := completed.Load()
@@ -480,7 +581,7 @@ func main() {
 		LatencyP95US:       percentile(lats, 95),
 		LatencyP99US:       percentile(lats, 99),
 		LatencyP999US:      percentile(lats, 99.9),
-		BalanceVerified:    observed == expected,
+		BalanceVerified:    balanceOK,
 		ObservedBalanceSum: observed,
 		ExpectedBalanceSum: expected,
 		FirstError:         firstErr,
@@ -495,8 +596,18 @@ func main() {
 	}
 
 	if *output != "" {
-		_ = os.MkdirAll(filepath.Dir(*output), 0o755)
-		data, _ := json.MarshalIndent(res, "", "  ")
-		_ = os.WriteFile(*output, data, 0o644)
+		if err := os.MkdirAll(filepath.Dir(*output), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir for %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "marshal json for %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*output, data, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "write json to %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
 	}
 }

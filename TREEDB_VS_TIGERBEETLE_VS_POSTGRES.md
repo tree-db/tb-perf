@@ -108,11 +108,12 @@ Exact same zero-dependency Go PG-wire v3 client executing `BEGIN; SELECT balance
 | `treedb-pgwire` (`relaxed`, row engine) | 64 | 100k | **5,605.5** | 84,083 | 50,453 | 6.72 ms | 10.72 ms | 16.30 ms | 52.60 ms | ✅ |
 
 **Key findings for `treedb-pgwire`:**
-1. **100% double-entry correctness under heavy contention:** Every single run (`c=4` and `c=64`, both `durable` and `relaxed`) preserved the exact `SUM(balance)` invariant (`balance_ok=true`).
-2. **Tail latency at `c=64`:** Even `treedb-pgwire` `durable` had **2× lower p99 latency** (`263.7 ms` vs `541.4 ms`) and **2.6× lower p999 latency** (`363.7 ms` vs `958.7 ms`) than `postgres:16`.
+1. **Aggregate balance preservation under contention:** Every single run (`c=4` and `c=64`, both `durable` and `relaxed`) preserved `SUM(balance) == num_accounts * initial_balance` (`balance_ok=true`). *(Note: verifying `SUM(balance)` alone does not reconcile individual account deltas against committed `transfers` rows.)*
+2. **Tail latency at `c=64` (outcome qualification):** Latency histograms record completed transfers (and insufficient-balance rejections) only — failed/aborted write-conflict attempts are **excluded** from the quoted percentiles. `treedb-pgwire` `durable` recorded `2,197` write-conflict aborts (`37.4%` of attempts) vs `0` for `postgres:16`, so its lower `p99` (`263.7 ms` vs `541.4 ms`) and `p999` (`363.7 ms` vs `958.7 ms`) apply only to **committed** transfers; future runs should report latency segmented by outcome (committed vs aborted).
 3. **Throughput gap vs native embedded TreeDB:** Under `treedb-pgwire` `durable`, throughput flatlined at `209–245 TPS` due to:
-   - Per-transaction `fsync` serialization without cross-session group commit in `treedb-pgwire`.
-   - Optimistic `collections: transaction write conflict` aborts (~15–37% of attempts under Zipfian hot-account contention across a 7-roundtrip `BEGIN..COMMIT` window).
+   - Per-transaction `fsync` serialization behind `m.txnCommitMu` (`collections/txn_mvcc.go:1376-1377`) preventing `engine/kv/command_wal_group_commit.go` from batching across sessions.
+   - An extra standalone `fdatasync` per `BIGSERIAL` `INSERT` inside `sql/dml.go:2950-2982, 3089-3147` (`2.10×` `fdatasync/tx` confirmed via `strace`).
+   - Optimistic `collections: transaction write conflict` aborts (`15–37%` of attempts under Zipfian hot-account contention across a 7-roundtrip `BEGIN..COMMIT` window).
 
 ### 3b. Compatibility Test: `tb-perf` Rust Client (`tokio-postgres`) vs `treedb-pgwire`
 
