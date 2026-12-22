@@ -142,6 +142,43 @@ func (z *zipfSampler) sample(r *rand.Rand) uint64 {
 	return uint64(lo + 1)
 }
 
+func (z *zipfSampler) sampleExcluding(r *rand.Rand, excl uint64) uint64 {
+	var pExcl float64
+	if excl == 1 {
+		pExcl = z.cdf[0]
+	} else {
+		pExcl = z.cdf[excl-1] - z.cdf[excl-2]
+	}
+	target := r.Float64() * (1.0 - pExcl)
+	var before float64
+	if excl > 1 {
+		before = z.cdf[excl-2]
+	}
+	if target < before {
+		lo, hi := 0, int(excl-2)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if z.cdf[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return uint64(lo + 1)
+	}
+	shifted := target + pExcl
+	lo, hi := int(excl), len(z.cdf)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if z.cdf[mid] < shifted {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return uint64(lo + 1)
+}
+
 func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 	src := z.sample(r)
 	for attempts := 0; attempts < 64; attempts++ {
@@ -149,10 +186,7 @@ func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 			return src, dst
 		}
 	}
-	if src == 1 {
-		return 1, 2
-	}
-	return src, 1
+	return src, z.sampleExcluding(r, src)
 }
 
 func accountKey(buf []byte, id uint64) []byte {
@@ -726,6 +760,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipfExp)
 		os.Exit(1)
 	}
+	if *runs < 1 {
+		fmt.Fprintf(os.Stderr, "invalid -runs %d: must be >= 1\n", *runs)
+		os.Exit(1)
+	}
+	if (*mode == "durable_batched" || *mode == "relaxed_batched") && *batchMax < 1 {
+		fmt.Fprintf(os.Stderr, "invalid -batch-max %d: must be >= 1 for batched mode\n", *batchMax)
+		os.Exit(1)
+	}
 	if *initialBalance < 0 || uint64(*initialBalance) > math.MaxInt64 / *numAccounts {
 		fmt.Fprintf(os.Stderr, "invalid -initial-balance %d for -num-accounts %d: total exceeds MaxInt64 or is negative\n", *initialBalance, *numAccounts)
 		os.Exit(1)
@@ -763,6 +805,7 @@ func main() {
 
 	var tpsList, p50List, p95List, p99List, p999List []float64
 	var sumCompleted, sumRejected, sumFailed uint64
+	anyBalanceFailed := false
 
 	for runID := 1; runID <= *runs; runID++ {
 		db, runDir, err := openTreeDB(*dir, *mode)
@@ -796,6 +839,7 @@ func main() {
 
 		ok, totalBal, accCount, verr := verifyTotalBalance(db, *numAccounts, expectedTotal)
 		if verr != nil || !ok {
+			anyBalanceFailed = true
 			results.Errors = append(results.Errors, fmt.Sprintf("Balance verification failed run %d: ok=%v total=%d expected=%d count=%d err=%v", runID, ok, totalBal, expectedTotal, accCount, verr))
 		}
 		diskBytes := dirSizeBytes(runDir)
@@ -873,5 +917,9 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("Saved JSON to %s\n", *output)
+	}
+	if anyBalanceFailed {
+		fmt.Fprintf(os.Stderr, "balance verification FAILED on one or more runs (see JSON errors)\n")
+		os.Exit(1)
 	}
 }

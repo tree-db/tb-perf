@@ -106,7 +106,7 @@ At peak tested concurrency (**`c=4096`**, 100k accounts, `zipf=1.0`, full `fsync
 
 Exact same zero-dependency Go PG-wire v3 client executing `BEGIN; SELECT balance FROM accounts WHERE id = $first FOR UPDATE; SELECT balance FROM accounts WHERE id = $second FOR UPDATE; UPDATE ...; UPDATE ...; INSERT INTO transfers ...; COMMIT;` (7 round-trips per transfer):
 
-| Backend | Concurrency | Accounts | TPS | Completed | Write Conflicts | p50 | p95 | p99 | p999 | Balance OK |
+| Backend | Concurrency | Accounts | TPS | Completed | Failed / Aborts* | p50 | p95 | p99 | p999 | Balance OK |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | `treedb-pgwire` (`durable`, row engine) | 4 | 1k | **209.4** | 2,094 | 371 | 16.10 ms | 27.33 ms | 33.92 ms | 43.88 ms | ✅ |
 | `postgres:16` (`synchronous_commit=on`) | 4 | 1k | **2,168.7** | 21,687 | 0 | 1.45 ms | 3.63 ms | 5.08 ms | 13.23 ms | ✅ |
@@ -114,6 +114,8 @@ Exact same zero-dependency Go PG-wire v3 client executing `BEGIN; SELECT balance
 | `treedb-pgwire` (`durable`, row engine) | 64 | 100k | **245.5** | 3,683 | 2,197 | 144.2 ms | 219.9 ms | 263.7 ms | 363.7 ms | ✅ |
 | `postgres:16` (`synchronous_commit=on`) | 64 | 100k | **2,113.7** | 31,705 | 0 | 4.16 ms | 190.8 ms | 541.4 ms | 958.7 ms | ✅ |
 | `treedb-pgwire` (`relaxed`, row engine) | 64 | 100k | **5,605.5** | 84,083 | 50,453 | 6.72 ms | 10.72 ms | 16.30 ms | 52.60 ms | ✅ |
+
+*\*`pgwire-bench` aggregates all failed attempts into `failed`; the baseline runs recorded `first_error: pg error: collections: transaction write conflict`.*
 
 **Key findings for `treedb-pgwire`:**
 1. **Aggregate balance preservation under contention:** Every single run (`c=4` and `c=64`, both `durable` and `relaxed`) preserved `SUM(balance) == num_accounts * initial_balance` (`balance_ok=true`). *(Note: verifying `SUM(balance)` alone does not reconcile individual account deltas against committed `transfers` rows.)*

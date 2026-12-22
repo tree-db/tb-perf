@@ -240,6 +240,43 @@ func (z *zipfSampler) sample(r *rand.Rand) uint64 {
 	return uint64(lo + 1)
 }
 
+func (z *zipfSampler) sampleExcluding(r *rand.Rand, excl uint64) uint64 {
+	var pExcl float64
+	if excl == 1 {
+		pExcl = z.cdf[0]
+	} else {
+		pExcl = z.cdf[excl-1] - z.cdf[excl-2]
+	}
+	target := r.Float64() * (1.0 - pExcl)
+	var before float64
+	if excl > 1 {
+		before = z.cdf[excl-2]
+	}
+	if target < before {
+		lo, hi := 0, int(excl-2)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if z.cdf[mid] < target {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		return uint64(lo + 1)
+	}
+	shifted := target + pExcl
+	lo, hi := int(excl), len(z.cdf)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if z.cdf[mid] < shifted {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return uint64(lo + 1)
+}
+
 func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 	src := z.sample(r)
 	for attempts := 0; attempts < 64; attempts++ {
@@ -247,10 +284,7 @@ func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 			return src, dst
 		}
 	}
-	if src == 1 {
-		return 1, 2
-	}
-	return src, 1
+	return src, z.sampleExcluding(r, src)
 }
 
 func percentile(sorted []uint64, p float64) uint64 {
@@ -287,6 +321,7 @@ type Result struct {
 	ObservedBalanceSum int64   `json:"observed_balance_sum"`
 	ExpectedBalanceSum int64   `json:"expected_balance_sum"`
 	FirstError         string  `json:"first_error,omitempty"`
+	AmbiguousCommits   uint64  `json:"ambiguous_commits,omitempty"`
 }
 
 func main() {
@@ -389,7 +424,7 @@ func main() {
 	}
 
 	var stop, measure atomic.Bool
-	var completed, rejected, failed atomic.Uint64
+	var completed, rejected, failed, ambiguousCommits atomic.Uint64
 	var firstErrMu sync.Mutex
 	var firstErr string
 	recordErr := func(err error) {
@@ -474,6 +509,11 @@ func main() {
 					}
 					c = nc
 					connsMu.Lock()
+					if stop.Load() {
+						connsMu.Unlock()
+						c.close()
+						return
+					}
 					activeConns[workerID] = c
 					connsMu.Unlock()
 				}
@@ -562,6 +602,7 @@ func main() {
 
 				if _, err := c.query("COMMIT"); err != nil {
 					if c.broken {
+						ambiguousCommits.Add(1)
 						recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
 					} else {
 						recordErr(err)
@@ -678,10 +719,11 @@ func main() {
 		ObservedBalanceSum: observed,
 		ExpectedBalanceSum: expected,
 		FirstError:         firstErr,
+		AmbiguousCommits:   ambiguousCommits.Load(),
 	}
 
-	fmt.Printf("[%s c=%d] %.1f TPS | completed=%d rejected=%d failed=%d | p50=%dus p95=%dus p99=%dus p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
-		res.Label, res.Concurrency, res.TPS, res.Completed, res.Rejected, res.Failed,
+	fmt.Printf("[%s c=%d] %.1f TPS | completed=%d rejected=%d failed=%d ambiguous_commits=%d | p50=%dus p95=%dus p99=%dus p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+		res.Label, res.Concurrency, res.TPS, res.Completed, res.Rejected, res.Failed, res.AmbiguousCommits,
 		res.LatencyP50US, res.LatencyP95US, res.LatencyP99US, res.LatencyP999US,
 		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum)
 	if res.FirstError != "" {
