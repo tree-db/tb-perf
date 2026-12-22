@@ -1,0 +1,502 @@
+package main
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Minimal PostgreSQL wire protocol v3 client (trust/no-auth or passwordless local)
+type pgConn struct {
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func dialPG(addr, user, db string) (*pgConn, error) {
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c := &pgConn{conn: conn, br: bufio.NewReaderSize(conn, 64*1024)}
+	if err := c.startup(user, db); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *pgConn) close() {
+	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
+	_ = c.conn.Close()
+}
+
+func (c *pgConn) readMsg() (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	msgType := hdr[0]
+	length := int(binary.BigEndian.Uint32(hdr[1:5]))
+	if length < 4 {
+		return 0, nil, fmt.Errorf("invalid pg msg length %d", length)
+	}
+	body := make([]byte, length-4)
+	if len(body) > 0 {
+		if _, err := io.ReadFull(c.br, body); err != nil {
+			return 0, nil, err
+		}
+	}
+	return msgType, body, nil
+}
+
+func (c *pgConn) startup(user, db string) error {
+	var payload []byte
+	var ver [4]byte
+	binary.BigEndian.PutUint32(ver[:], 196608) // v3.0
+	payload = append(payload, ver[:]...)
+	payload = append(payload, "user\x00"...)
+	payload = append(payload, user...)
+	payload = append(payload, 0)
+	payload = append(payload, "database\x00"...)
+	payload = append(payload, db...)
+	payload = append(payload, 0, 0)
+
+	var frame [4]byte
+	binary.BigEndian.PutUint32(frame[:], uint32(4+len(payload)))
+	if _, err := c.conn.Write(append(frame[:], payload...)); err != nil {
+		return err
+	}
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			return err
+		}
+		switch mt {
+		case 'R':
+			if len(body) >= 4 {
+				authType := binary.BigEndian.Uint32(body[:4])
+				if authType == 0 {
+					continue
+				}
+				return fmt.Errorf("unsupported auth type %d", authType)
+			}
+		case 'Z':
+			return nil
+		case 'E':
+			return fmt.Errorf("startup error: %s", parsePGError(body))
+		default:
+			// Ignore S, K, N, etc.
+		}
+	}
+}
+
+func parsePGError(body []byte) string {
+	var msg string
+	i := 0
+	for i < len(body) && body[i] != 0 {
+		t := body[i]
+		i++
+		end := i
+		for end < len(body) && body[end] != 0 {
+			end++
+		}
+		val := string(body[i:end])
+		if t == 'M' {
+			msg = val
+		}
+		i = end + 1
+	}
+	if msg == "" {
+		return string(body)
+	}
+	return msg
+}
+
+func (c *pgConn) query(sql string) ([][]string, error) {
+	length := uint32(4 + len(sql) + 1)
+	buf := make([]byte, 1+length)
+	buf[0] = 'Q'
+	binary.BigEndian.PutUint32(buf[1:5], length)
+	copy(buf[5:], sql)
+	buf[len(buf)-1] = 0
+	if _, err := c.conn.Write(buf); err != nil {
+		return nil, err
+	}
+
+	var rows [][]string
+	var firstErr error
+	for {
+		mt, body, err := c.readMsg()
+		if err != nil {
+			return nil, err
+		}
+		switch mt {
+		case 'D':
+			if len(body) < 2 {
+				continue
+			}
+			ncols := int(binary.BigEndian.Uint16(body[:2]))
+			row := make([]string, ncols)
+			off := 2
+			for col := 0; col < ncols; col++ {
+				if off+4 > len(body) {
+					break
+				}
+				flen := int(int32(binary.BigEndian.Uint32(body[off : off+4])))
+				off += 4
+				if flen >= 0 && off+flen <= len(body) {
+					row[col] = string(body[off : off+flen])
+					off += flen
+				}
+			}
+			rows = append(rows, row)
+		case 'E':
+			if firstErr == nil {
+				firstErr = fmt.Errorf("pg error: %s", parsePGError(body))
+			}
+		case 'Z':
+			return rows, firstErr
+		default:
+			// Ignore T, C, N, I, etc.
+		}
+	}
+}
+
+type zipfSampler struct {
+	cdf []float64
+}
+
+func newZipfSampler(n uint64, s float64) *zipfSampler {
+	cdf := make([]float64, n)
+	var sum float64
+	if s == 0 {
+		for i := uint64(0); i < n; i++ {
+			sum += 1.0
+			cdf[i] = sum
+		}
+	} else {
+		for i := uint64(1); i <= n; i++ {
+			sum += 1.0 / math.Pow(float64(i), s)
+			cdf[i-1] = sum
+		}
+	}
+	inv := 1.0 / sum
+	for i := range cdf {
+		cdf[i] *= inv
+	}
+	cdf[len(cdf)-1] = 1.0
+	return &zipfSampler{cdf: cdf}
+}
+
+func (z *zipfSampler) sample(r *rand.Rand) uint64 {
+	u := r.Float64()
+	lo, hi := 0, len(z.cdf)-1
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if z.cdf[mid] < u {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return uint64(lo + 1)
+}
+
+func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
+	src := z.sample(r)
+	dst := z.sample(r)
+	for dst == src {
+		dst = z.sample(r)
+	}
+	return src, dst
+}
+
+func percentile(sorted []uint64, p float64) uint64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(math.Ceil(p/100.0*float64(len(sorted)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(sorted) {
+		idx = len(sorted) - 1
+	}
+	return sorted[idx]
+}
+
+type Result struct {
+	Label              string  `json:"label"`
+	Addr               string  `json:"addr"`
+	Concurrency        int     `json:"concurrency"`
+	NumAccounts        uint64  `json:"num_accounts"`
+	Zipf               float64 `json:"zipf"`
+	WarmupSecs         int     `json:"warmup_secs"`
+	TestSecs           int     `json:"test_secs"`
+	TPS                float64 `json:"tps"`
+	Completed          uint64  `json:"completed"`
+	Rejected           uint64  `json:"rejected"`
+	Failed             uint64  `json:"failed"`
+	LatencyP50US       uint64  `json:"latency_p50_us"`
+	LatencyP95US       uint64  `json:"latency_p95_us"`
+	LatencyP99US       uint64  `json:"latency_p99_us"`
+	LatencyP999US      uint64  `json:"latency_p999_us"`
+	BalanceVerified    bool    `json:"balance_verified"`
+	ObservedBalanceSum int64   `json:"observed_balance_sum"`
+	ExpectedBalanceSum int64   `json:"expected_balance_sum"`
+	FirstError         string  `json:"first_error,omitempty"`
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:15432", "PG wire host:port")
+	user := flag.String("user", "postgres", "PG user")
+	db := flag.String("db", "postgres", "PG database")
+	label := flag.String("label", "treedb_pgwire", "Label for output")
+	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers")
+	numAccounts := flag.Uint64("num-accounts", 1000, "Number of accounts")
+	zipf := flag.Float64("zipf", 1.0, "Zipfian exponent")
+	initialBalance := flag.Int64("initial-balance", 1000000, "Initial balance")
+	minAmount := flag.Int64("min-amount", 1, "Min amount")
+	maxAmount := flag.Int64("max-amount", 1000, "Max amount")
+	warmupSecs := flag.Int("warmup-secs", 5, "Warmup seconds")
+	testSecs := flag.Int("test-secs", 10, "Measurement seconds")
+	initSchema := flag.Bool("init", true, "Create schema and seed accounts")
+	output := flag.String("output", "", "JSON output path")
+	flag.Parse()
+
+	if *initSchema {
+		c, err := dialPG(*addr, *user, *db)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dial init failed: %v\n", err)
+			os.Exit(1)
+		}
+		_, _ = c.query("DROP TABLE IF EXISTS transfers")
+		_, _ = c.query("DROP TABLE IF EXISTS accounts")
+		if _, err := c.query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0)"); err != nil {
+			fmt.Fprintf(os.Stderr, "create accounts failed: %v\n", err)
+			os.Exit(1)
+		}
+		if _, err := c.query("CREATE TABLE transfers (id BIGSERIAL PRIMARY KEY, source_id BIGINT NOT NULL, dest_id BIGINT NOT NULL, amount BIGINT NOT NULL)"); err != nil {
+			fmt.Fprintf(os.Stderr, "create transfers failed: %v\n", err)
+			os.Exit(1)
+		}
+		const chunk = 500
+		for start := uint64(1); start <= *numAccounts; start += chunk {
+			end := min(start+chunk-1, *numAccounts)
+			var sb strings.Builder
+			sb.WriteString("INSERT INTO accounts (id, balance) VALUES ")
+			for id := start; id <= end; id++ {
+				if id > start {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, "(%d,%d)", id, *initialBalance)
+			}
+			if _, err := c.query(sb.String()); err != nil {
+				fmt.Fprintf(os.Stderr, "seed accounts failed at %d: %v\n", start, err)
+				os.Exit(1)
+			}
+		}
+		c.close()
+	}
+
+	sampler := newZipfSampler(*numAccounts, *zipf)
+	var stop, measure atomic.Bool
+	var completed, rejected, failed atomic.Uint64
+	var firstErrMu sync.Mutex
+	var firstErr string
+	recordErr := func(err error) {
+		firstErrMu.Lock()
+		if firstErr == "" && err != nil {
+			firstErr = err.Error()
+		}
+		firstErrMu.Unlock()
+	}
+
+	latPerWorker := make([][]uint64, *concurrency)
+	var wg sync.WaitGroup
+	wg.Add(*concurrency)
+
+	for w := 0; w < *concurrency; w++ {
+		go func(workerID int) {
+			defer wg.Done()
+			c, err := dialPG(*addr, *user, *db)
+			if err != nil {
+				recordErr(err)
+				failed.Add(1)
+				return
+			}
+			defer c.close()
+
+			r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
+			span := *maxAmount - *minAmount + 1
+			localLat := make([]uint64, 0, 8192)
+
+			for !stop.Load() {
+				src, dst := sampler.samplePair(r)
+				amt := *minAmount + r.Int64N(span)
+				first, second := src, dst
+				if dst < src {
+					first, second = dst, src
+				}
+
+				t0 := time.Now()
+				_, err := c.query("BEGIN")
+				if err != nil {
+					_, _ = c.query("ROLLBACK")
+					recordErr(err)
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+
+				r1, err1 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", first))
+				r2, err2 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", second))
+				if err1 != nil || err2 != nil || len(r1) == 0 || len(r2) == 0 {
+					_, _ = c.query("ROLLBACK")
+					if err1 != nil {
+						recordErr(err1)
+					} else if err2 != nil {
+						recordErr(err2)
+					}
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+
+				var srcBal int64
+				if src == first {
+					srcBal, _ = strconv.ParseInt(strings.TrimSpace(r1[0][0]), 10, 64)
+				} else {
+					srcBal, _ = strconv.ParseInt(strings.TrimSpace(r2[0][0]), 10, 64)
+				}
+
+				if srcBal < amt {
+					_, _ = c.query("ROLLBACK")
+					latUS := uint64(time.Since(t0).Microseconds())
+					if measure.Load() {
+						rejected.Add(1)
+						localLat = append(localLat, latUS)
+					}
+					continue
+				}
+
+				_, u1 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance - %d WHERE id = %d", amt, src))
+				_, u2 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance + %d WHERE id = %d", amt, dst))
+				_, i1 := c.query(fmt.Sprintf("INSERT INTO transfers (source_id, dest_id, amount) VALUES (%d, %d, %d)", src, dst, amt))
+				if u1 != nil || u2 != nil || i1 != nil {
+					_, _ = c.query("ROLLBACK")
+					if u1 != nil {
+						recordErr(u1)
+					} else if u2 != nil {
+						recordErr(u2)
+					} else {
+						recordErr(i1)
+					}
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+
+				if _, err := c.query("COMMIT"); err != nil {
+					_, _ = c.query("ROLLBACK")
+					recordErr(err)
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+				latUS := uint64(time.Since(t0).Microseconds())
+				if measure.Load() {
+					completed.Add(1)
+					localLat = append(localLat, latUS)
+				}
+			}
+			latPerWorker[workerID] = localLat
+		}(w)
+	}
+
+	time.Sleep(time.Duration(*warmupSecs) * time.Second)
+	measure.Store(true)
+	time.Sleep(time.Duration(*testSecs) * time.Second)
+	stop.Store(true)
+	wg.Wait()
+
+	var lats []uint64
+	for _, l := range latPerWorker {
+		lats = append(lats, l...)
+	}
+	slices.Sort(lats)
+
+	// Verify balance sum
+	expected := int64(*numAccounts) * *initialBalance
+	var observed int64
+	vc, err := dialPG(*addr, *user, *db)
+	if err == nil {
+		rows, qerr := vc.query("SELECT SUM(balance) FROM accounts")
+		if qerr == nil && len(rows) > 0 && len(rows[0]) > 0 {
+			observed, _ = strconv.ParseInt(strings.TrimSpace(rows[0][0]), 10, 64)
+		} else if qerr != nil {
+			recordErr(qerr)
+		}
+		vc.close()
+	} else {
+		recordErr(err)
+	}
+
+	comp := completed.Load()
+	rej := rejected.Load()
+	fail := failed.Load()
+	tps := float64(comp+rej) / float64(*testSecs)
+	res := Result{
+		Label:              *label,
+		Addr:               *addr,
+		Concurrency:        *concurrency,
+		NumAccounts:        *numAccounts,
+		Zipf:               *zipf,
+		WarmupSecs:         *warmupSecs,
+		TestSecs:           *testSecs,
+		TPS:                tps,
+		Completed:          comp,
+		Rejected:           rej,
+		Failed:             fail,
+		LatencyP50US:       percentile(lats, 50),
+		LatencyP95US:       percentile(lats, 95),
+		LatencyP99US:       percentile(lats, 99),
+		LatencyP999US:      percentile(lats, 99.9),
+		BalanceVerified:    observed == expected,
+		ObservedBalanceSum: observed,
+		ExpectedBalanceSum: expected,
+		FirstError:         firstErr,
+	}
+
+	fmt.Printf("[%s c=%d] %.1f TPS | completed=%d rejected=%d failed=%d | p50=%dus p95=%dus p99=%dus p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+		res.Label, res.Concurrency, res.TPS, res.Completed, res.Rejected, res.Failed,
+		res.LatencyP50US, res.LatencyP95US, res.LatencyP99US, res.LatencyP999US,
+		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum)
+	if res.FirstError != "" {
+		fmt.Printf("  first_error: %s\n", res.FirstError)
+	}
+
+	if *output != "" {
+		_ = os.MkdirAll(filepath.Dir(*output), 0o755)
+		data, _ := json.MarshalIndent(res, "", "  ")
+		_ = os.WriteFile(*output, data, 0o644)
+	}
+}
