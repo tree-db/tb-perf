@@ -100,7 +100,10 @@ type zipfSampler struct {
 	cdf []float64
 }
 
-func newZipfSampler(n uint64, s float64) *zipfSampler {
+func newZipfSampler(n uint64, s float64) (*zipfSampler, error) {
+	if n < 2 {
+		return nil, fmt.Errorf("num_accounts must be >= 2, got %d", n)
+	}
 	cdf := make([]float64, n)
 	var sum float64
 	if s == 0 {
@@ -119,7 +122,10 @@ func newZipfSampler(n uint64, s float64) *zipfSampler {
 		cdf[i] *= inv
 	}
 	cdf[len(cdf)-1] = 1.0
-	return &zipfSampler{n: n, cdf: cdf}
+	if cdf[0] >= 1.0 {
+		return nil, fmt.Errorf("degenerate Zipfian CDF for num_accounts=%d zipf=%v: fewer than 2 reachable accounts", n, s)
+	}
+	return &zipfSampler{n: n, cdf: cdf}, nil
 }
 
 func (z *zipfSampler) sample(r *rand.Rand) uint64 {
@@ -138,11 +144,15 @@ func (z *zipfSampler) sample(r *rand.Rand) uint64 {
 
 func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 	src := z.sample(r)
-	dst := z.sample(r)
-	for dst == src {
-		dst = z.sample(r)
+	for attempts := 0; attempts < 64; attempts++ {
+		if dst := z.sample(r); dst != src {
+			return src, dst
+		}
 	}
-	return src, dst
+	if src == 1 {
+		return 1, 2
+	}
+	return src, 1
 }
 
 func accountKey(buf []byte, id uint64) []byte {
@@ -250,6 +260,9 @@ func verifyTotalBalance(db *treedb.DB, numAccounts uint64, expected int64) (bool
 		}
 		if bal < 0 {
 			return false, total, count, fmt.Errorf("negative balance %d at key %x", bal, it.Key())
+		}
+		if total > math.MaxInt64-bal {
+			return false, total, count, fmt.Errorf("balance sum overflow at key %x (total=%d bal=%d)", it.Key(), total, bal)
 		}
 		total += bal
 		count++
@@ -388,8 +401,12 @@ func runSingleMode(
 					dbal, okD := decodeBalance(dbBytes)
 					if !okS || !okD {
 						st = statusAccountNotFound
-					} else if sb < amt {
-						st = statusInsufficientBalance
+					} else if sb < amt || dbal > math.MaxInt64-amt {
+						if sb < amt {
+							st = statusInsufficientBalance
+						} else {
+							st = statusFailed
+						}
 					} else {
 						txID := nextTXID.Add(1)
 						b := db.NewBatch()
@@ -450,6 +467,8 @@ func runSingleMode(
 	time.Sleep(warmupDur)
 	measure.Store(true)
 	time.Sleep(testDur)
+	// End the measurement window before draining in-flight workers.
+	measure.Store(false)
 	stop.Store(true)
 	wg.Wait()
 
@@ -552,6 +571,10 @@ func runBatchedMode(
 					dstBal = bal
 				}
 
+				if dstBal > math.MaxInt64-r.amount {
+					statuses = append(statuses, statusFailed)
+					continue
+				}
 				newSrc := srcBal - r.amount
 				newDst := dstBal + r.amount
 				nextTXID++
@@ -645,6 +668,8 @@ func runBatchedMode(
 	time.Sleep(warmupDur)
 	measure.Store(true)
 	time.Sleep(testDur)
+	// End the measurement window before draining in-flight requests/batches.
+	measure.Store(false)
 	stop.Store(true)
 	wg.Wait()
 	close(reqCh)
@@ -701,8 +726,16 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipfExp)
 		os.Exit(1)
 	}
+	if *initialBalance < 0 || uint64(*initialBalance) > math.MaxInt64 / *numAccounts {
+		fmt.Fprintf(os.Stderr, "invalid -initial-balance %d for -num-accounts %d: total exceeds MaxInt64 or is negative\n", *initialBalance, *numAccounts)
+		os.Exit(1)
+	}
 
-	sampler := newZipfSampler(*numAccounts, *zipfExp)
+	sampler, err := newZipfSampler(*numAccounts, *zipfExp)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid Zipf configuration: %v\n", err)
+		os.Exit(1)
+	}
 	warmupDur := time.Duration(*warmupSecs) * time.Second
 	testDur := time.Duration(*testSecs) * time.Second
 	expectedTotal := int64(*numAccounts) * *initialBalance

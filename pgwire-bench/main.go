@@ -22,8 +22,9 @@ import (
 
 // Minimal PostgreSQL wire protocol v3 client (trust/no-auth or passwordless local)
 type pgConn struct {
-	conn net.Conn
-	br   *bufio.Reader
+	conn   net.Conn
+	br     *bufio.Reader
+	broken bool
 }
 
 func dialPG(addr, user, db string) (*pgConn, error) {
@@ -40,8 +41,18 @@ func dialPG(addr, user, db string) (*pgConn, error) {
 }
 
 func (c *pgConn) close() {
-	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
+	if !c.broken {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
+	}
+	c.broken = true
 	_ = c.conn.Close()
+}
+
+func (c *pgConn) failIO(err error) error {
+	c.broken = true
+	_ = c.conn.Close()
+	return err
 }
 
 func (c *pgConn) readMsg() (byte, []byte, error) {
@@ -129,6 +140,9 @@ func parsePGError(body []byte) string {
 }
 
 func (c *pgConn) query(sql string) ([][]string, error) {
+	if c.broken {
+		return nil, fmt.Errorf("connection closed after prior wire error")
+	}
 	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
 	defer c.conn.SetDeadline(time.Time{})
 	length := uint32(4 + len(sql) + 1)
@@ -138,7 +152,7 @@ func (c *pgConn) query(sql string) ([][]string, error) {
 	copy(buf[5:], sql)
 	buf[len(buf)-1] = 0
 	if _, err := c.conn.Write(buf); err != nil {
-		return nil, err
+		return nil, c.failIO(err)
 	}
 
 	var rows [][]string
@@ -146,7 +160,7 @@ func (c *pgConn) query(sql string) ([][]string, error) {
 	for {
 		mt, body, err := c.readMsg()
 		if err != nil {
-			return nil, err
+			return nil, c.failIO(err)
 		}
 		switch mt {
 		case 'D':
@@ -184,7 +198,10 @@ type zipfSampler struct {
 	cdf []float64
 }
 
-func newZipfSampler(n uint64, s float64) *zipfSampler {
+func newZipfSampler(n uint64, s float64) (*zipfSampler, error) {
+	if n < 2 {
+		return nil, fmt.Errorf("num_accounts must be >= 2, got %d", n)
+	}
 	cdf := make([]float64, n)
 	var sum float64
 	if s == 0 {
@@ -203,7 +220,10 @@ func newZipfSampler(n uint64, s float64) *zipfSampler {
 		cdf[i] *= inv
 	}
 	cdf[len(cdf)-1] = 1.0
-	return &zipfSampler{cdf: cdf}
+	if cdf[0] >= 1.0 {
+		return nil, fmt.Errorf("degenerate Zipfian CDF for num_accounts=%d zipf=%v: fewer than 2 reachable accounts", n, s)
+	}
+	return &zipfSampler{cdf: cdf}, nil
 }
 
 func (z *zipfSampler) sample(r *rand.Rand) uint64 {
@@ -222,11 +242,15 @@ func (z *zipfSampler) sample(r *rand.Rand) uint64 {
 
 func (z *zipfSampler) samplePair(r *rand.Rand) (uint64, uint64) {
 	src := z.sample(r)
-	dst := z.sample(r)
-	for dst == src {
-		dst = z.sample(r)
+	for attempts := 0; attempts < 64; attempts++ {
+		if dst := z.sample(r); dst != src {
+			return src, dst
+		}
 	}
-	return src, dst
+	if src == 1 {
+		return 1, 2
+	}
+	return src, 1
 }
 
 func percentile(sorted []uint64, p float64) uint64 {
@@ -307,6 +331,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipf)
 		os.Exit(1)
 	}
+	if *initialBalance < 0 || uint64(*initialBalance) > math.MaxInt64 / *numAccounts {
+		fmt.Fprintf(os.Stderr, "invalid -initial-balance %d for -num-accounts %d: total exceeds MaxInt64 or is negative\n", *initialBalance, *numAccounts)
+		os.Exit(1)
+	}
+	sampler, err := newZipfSampler(*numAccounts, *zipf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid Zipf configuration: %v\n", err)
+		os.Exit(1)
+	}
 
 	if *initSchema {
 		c, err := dialPG(*addr, *user, *db)
@@ -355,7 +388,6 @@ func main() {
 		c.close()
 	}
 
-	sampler := newZipfSampler(*numAccounts, *zipf)
 	var stop, measure atomic.Bool
 	var completed, rejected, failed atomic.Uint64
 	var firstErrMu sync.Mutex
@@ -392,7 +424,9 @@ func main() {
 				connsMu.Lock()
 				activeConns[workerID] = nil
 				connsMu.Unlock()
-				c.close()
+				if c != nil {
+					c.close()
+				}
 			}()
 			readyCh <- nil
 			<-startCh
@@ -404,7 +438,45 @@ func main() {
 			span := *maxAmount - *minAmount + 1
 			localLat := make([]uint64, 0, 8192)
 
+			rollbackOrReconnect := func() {
+				if c == nil || c.broken {
+					c = nil
+					connsMu.Lock()
+					activeConns[workerID] = nil
+					connsMu.Unlock()
+					if !stop.Load() {
+						if nc, derr := dialPG(*addr, *user, *db); derr == nil {
+							c = nc
+							connsMu.Lock()
+							activeConns[workerID] = c
+							connsMu.Unlock()
+						}
+					}
+					return
+				}
+				if _, rerr := c.query("ROLLBACK"); rerr != nil && c.broken {
+					c = nil
+					connsMu.Lock()
+					activeConns[workerID] = nil
+					connsMu.Unlock()
+				}
+			}
+
 			for !stop.Load() {
+				if c == nil || c.broken {
+					nc, derr := dialPG(*addr, *user, *db)
+					if derr != nil {
+						recordErr(derr)
+						if measure.Load() {
+							failed.Add(1)
+						}
+						continue
+					}
+					c = nc
+					connsMu.Lock()
+					activeConns[workerID] = c
+					connsMu.Unlock()
+				}
 				src, dst := sampler.samplePair(r)
 				amt := *minAmount + r.Int64N(span)
 				first, second := src, dst
@@ -415,7 +487,7 @@ func main() {
 				t0 := time.Now()
 				_, err := c.query("BEGIN")
 				if err != nil {
-					_, _ = c.query("ROLLBACK")
+					rollbackOrReconnect()
 					recordErr(err)
 					if measure.Load() {
 						failed.Add(1)
@@ -424,12 +496,20 @@ func main() {
 				}
 
 				r1, err1 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", first))
-				r2, err2 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", second))
-				if err1 != nil || err2 != nil || len(r1) == 0 || len(r2) == 0 {
-					_, _ = c.query("ROLLBACK")
+				if err1 != nil || len(r1) == 0 {
+					rollbackOrReconnect()
 					if err1 != nil {
 						recordErr(err1)
-					} else if err2 != nil {
+					}
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+				r2, err2 := c.query(fmt.Sprintf("SELECT balance FROM accounts WHERE id = %d FOR UPDATE", second))
+				if err2 != nil || len(r2) == 0 {
+					rollbackOrReconnect()
+					if err2 != nil {
 						recordErr(err2)
 					}
 					if measure.Load() {
@@ -446,7 +526,7 @@ func main() {
 				}
 
 				if srcBal < amt {
-					_, _ = c.query("ROLLBACK")
+					rollbackOrReconnect()
 					latUS := uint64(time.Since(t0).Microseconds())
 					if measure.Load() {
 						rejected.Add(1)
@@ -455,18 +535,25 @@ func main() {
 					continue
 				}
 
-				_, u1 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance - %d WHERE id = %d", amt, src))
-				_, u2 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance + %d WHERE id = %d", amt, dst))
-				_, i1 := c.query(fmt.Sprintf("INSERT INTO transfers (source_id, dest_id, amount) VALUES (%d, %d, %d)", src, dst, amt))
-				if u1 != nil || u2 != nil || i1 != nil {
-					_, _ = c.query("ROLLBACK")
-					if u1 != nil {
-						recordErr(u1)
-					} else if u2 != nil {
-						recordErr(u2)
-					} else {
-						recordErr(i1)
+				if _, u1 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance - %d WHERE id = %d", amt, src)); u1 != nil {
+					rollbackOrReconnect()
+					recordErr(u1)
+					if measure.Load() {
+						failed.Add(1)
 					}
+					continue
+				}
+				if _, u2 := c.query(fmt.Sprintf("UPDATE accounts SET balance = balance + %d WHERE id = %d", amt, dst)); u2 != nil {
+					rollbackOrReconnect()
+					recordErr(u2)
+					if measure.Load() {
+						failed.Add(1)
+					}
+					continue
+				}
+				if _, i1 := c.query(fmt.Sprintf("INSERT INTO transfers (source_id, dest_id, amount) VALUES (%d, %d, %d)", src, dst, amt)); i1 != nil {
+					rollbackOrReconnect()
+					recordErr(i1)
 					if measure.Load() {
 						failed.Add(1)
 					}
@@ -474,8 +561,12 @@ func main() {
 				}
 
 				if _, err := c.query("COMMIT"); err != nil {
-					_, _ = c.query("ROLLBACK")
-					recordErr(err)
+					if c.broken {
+						recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
+					} else {
+						recordErr(err)
+					}
+					rollbackOrReconnect()
 					if measure.Load() {
 						failed.Add(1)
 					}
@@ -509,6 +600,8 @@ func main() {
 	time.Sleep(time.Duration(*warmupSecs) * time.Second)
 	measure.Store(true)
 	time.Sleep(time.Duration(*testSecs) * time.Second)
+	// End the measurement window before stopping/draining in-flight work.
+	measure.Store(false)
 	stop.Store(true)
 	doneCh := make(chan struct{})
 	go func() {
@@ -609,5 +702,10 @@ func main() {
 			fmt.Fprintf(os.Stderr, "write json to %s failed: %v\n", *output, err)
 			os.Exit(1)
 		}
+	}
+	if !res.BalanceVerified {
+		fmt.Fprintf(os.Stderr, "balance verification FAILED: observed=%d expected=%d err=%s\n",
+			res.ObservedBalanceSum, res.ExpectedBalanceSum, res.FirstError)
+		os.Exit(1)
 	}
 }

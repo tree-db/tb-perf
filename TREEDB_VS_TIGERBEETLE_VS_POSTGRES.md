@@ -24,11 +24,11 @@ Comparative double-entry bookkeeping benchmark report using [`softwaremill/tb-pe
 
 ## Summary Headline
 
-At peak tested concurrency (**`c=4096`**, 100k accounts, `zipf=1.0`, full `fsync` durability):
+At peak tested concurrency (**`c=4096`**, 100k accounts, `zipf=1.0`, full `fsync` durability), for these tested configurations (see topology & write-work notes above):
 
 - **TreeDB `durable_batched` (embedded, fsync):** **646,089.5 TPS** (`p50=5.04 ms`, `p99=12.77 ms`)
-  - **11.8× faster than TigerBeetle** (`54,862.5 TPS`, `p50=18.53 ms`, `p99=293.61 ms`)
-  - **64.2× faster than PostgreSQL `batched`** (`10,063.5 TPS`, `p50=366.4 ms`, `p99=597.5 ms`)
+  - **11.8×** TigerBeetle (`54,862.5 TPS`, `p50=18.53 ms`, `p99=293.61 ms`) — embedded Go KV vs Dockerized VSR server
+  - **64.2×** PostgreSQL `batched` (`10,063.5 TPS`, `p50=366.4 ms`, `p99=597.5 ms`) — embedded Go KV vs Dockerized PG server; **write-work caveat:** `treedb-tbperf` writes one audit record per successful transfer and coalesces account balance updates to one final `Set` per touched account per batch, whereas PostgreSQL's `batch_transfers` executes two `UPDATE` statements plus one `INSERT` inside a per-transfer PL/pgSQL subtransaction.
 - **TreeDB `relaxed_batched` (embedded, WAL on, no fsync):** **938,710.3 TPS** (`p50=3.59 ms`, `p99=7.82 ms`)
 
 ---
