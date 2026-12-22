@@ -35,16 +35,18 @@ At peak tested concurrency (**`c=4096`**, 100k accounts, `zipf=1.0`, full `fsync
 
 ## 1. Sanity Benchmarks (`c=4`, 1,000 accounts, `zipf=1.0`, 5s warmup / 10s test)
 
-| Engine / Mode | Durability | TPS | Completed | Rejected | Failed | p50 | p95 | p99 | p999 | Avg Batch | Balance OK |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| TigerBeetle | fsync (VSR 1r) | **213.9** | 2,139 | 0 | 0 | 12.56 ms | 14.87 ms | 28.37 ms | 47.55 ms | — | ✅ |
-| PostgreSQL `standard` (`FOR UPDATE`) | `synchronous_commit=on` | **1,284.8** | 12,848 | 0 | 0 | 1.64 ms | 3.32 ms | 5.83 ms | 13.67 ms | — | ✅ |
-| PostgreSQL `atomic` | `synchronous_commit=on` | **1,362.8** | 13,628 | 0 | 0 | 1.64 ms | 2.97 ms | 4.73 ms | 12.34 ms | — | ✅ |
-| PostgreSQL `batched` (`batch_transfers`) | `synchronous_commit=on` | **1,382.3** | 13,823 | 0 | 0 | 1.51 ms | 1.97 ms | 3.37 ms | 9.04 ms | — | ✅ |
-| TreeDB `durable_single` (embedded) | `ProfileCommandWALDurable` | **1,664.8** | 16,648 | 0 | 0 | 1.94 ms | 5.48 ms | 7.62 ms | 17.88 ms | — | ✅ |
-| TreeDB `durable_batched` (embedded, v2) | `ProfileCommandWALDurable` | **2,729.8** | 27,298 | 0 | 0 | 1.45 ms | 1.48 ms | 1.52 ms | 9.33 ms | 2.0 | ✅ |
-| TreeDB `relaxed_batched` (embedded, v2) | `ProfileCommandWALRelaxed` | **148,868.2** | 1,463,519 | 25,163 | 0 | 8 µs | 66 µs | 71 µs | 228 µs | 1.3 | ✅ |
+| Engine / Mode | Durability | TPS | Completed | Rejected | Rejected % | Failed | p50 | p95 | p99 | p999 | Avg Batch | Balance OK |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| TigerBeetle | fsync (VSR 1r) | **213.9** | 2,139 | 0 | 0.00% | 0 | 12.56 ms | 14.87 ms | 28.37 ms | 47.55 ms | — | ✅ |
+| PostgreSQL `standard` (`FOR UPDATE`) | `synchronous_commit=on` | **1,284.8** | 12,848 | 0 | 0.00% | 0 | 1.64 ms | 3.32 ms | 5.83 ms | 13.67 ms | — | ✅ |
+| PostgreSQL `atomic` | `synchronous_commit=on` | **1,362.8** | 13,628 | 0 | 0.00% | 0 | 1.64 ms | 2.97 ms | 4.73 ms | 12.34 ms | — | ✅ |
+| PostgreSQL `batched` (`batch_transfers`) | `synchronous_commit=on` | **1,382.3** | 13,823 | 0 | 0.00% | 0 | 1.51 ms | 1.97 ms | 3.37 ms | 9.04 ms | — | ✅ |
+| TreeDB `durable_single` (embedded) | `ProfileCommandWALDurable` | **1,664.8** | 16,648 | 0 | 0.00% | 0 | 1.94 ms | 5.48 ms | 7.62 ms | 17.88 ms | — | ✅ |
+| TreeDB `durable_batched` (embedded, v2) | `ProfileCommandWALDurable` | **2,729.8** | 27,298 | 0 | 0.00% | 0 | 1.45 ms | 1.48 ms | 1.52 ms | 9.33 ms | 2.0 | ✅ |
+| TreeDB `relaxed_batched` (embedded, v2) | `ProfileCommandWALRelaxed` | **148,868.2** | 1,463,519 | 25,163 | 1.69% | 0 | 8 µs | 66 µs | 71 µs | 228 µs | 1.3 | ✅ |
 
+> **Note:** Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact values for `c=4` are `0.0000%` for all rows except `relaxed_batched` at `1.6903%`).
+>
 > **Note:** An initial `relaxed_batched` run (`v1`, `90,793.9 TPS`) caught a balance mismatch (`total=963,093,635` vs `1,000,000,000`) caused by buffer aliasing in `treedb-tbperf/main.go` (reusing stack buffers `kbuf`/`vbuf`/`tk`/`tv` across `b.Set` calls in the same batch). Allocating fresh slices per `b.Set` resolved it completely (`v2`, `balance_ok=true`, zero errors across all subsequent runs).
 
 ---
@@ -53,33 +55,39 @@ At peak tested concurrency (**`c=4096`**, 100k accounts, `zipf=1.0`, full `fsync
 
 ### `c=64`
 
-| Engine / Mode | TPS | Completed | Rejected | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| PostgreSQL `atomic` | **2,004.6** | 30,069 | 0 | 0 | 3.12 ms | 176.7 ms | 500.3 ms | 989.9 ms | — | — | ✅ |
-| TigerBeetle | **2,970.4** | 44,556 | 0 | 0 | 14.16 ms | 19.37 ms | 19.87 ms | 19.99 ms | — | — | ⚠️* |
-| PostgreSQL `batched` | **8,858.8** | 132,882 | 0 | 0 | 5.52 ms | 9.99 ms | 14.77 ms | 38.19 ms | — | — | ✅ |
-| **TreeDB `durable_batched` (fsync)** | **39,369.1** | 589,079 | 1,457 | 0 | **1.53 ms** | **1.74 ms** | **4.37 ms** | **12.97 ms** | 32.3 | 128.6 MB | ✅ |
-| **TreeDB `relaxed_batched` (WAL, no fsync)** | **227,572.2** | 3,391,518 | 22,065 | 0 | **203 µs** | **772 µs** | **2.17 ms** | **3.76 ms** | 12.7 | 824.5 MB | ✅ |
+| Engine / Mode | TPS | Completed | Rejected | Rejected % | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PostgreSQL `atomic` | **2,004.6** | 30,069 | 0 | 0.00% | 0 | 3.12 ms | 176.7 ms | 500.3 ms | 989.9 ms | — | — | ✅ |
+| TigerBeetle | **2,970.4** | 44,556 | 0 | 0.00% | 0 | 14.16 ms | 19.37 ms | 19.87 ms | 19.99 ms | — | — | ⚠️* |
+| PostgreSQL `batched` | **8,858.8** | 132,882 | 0 | 0.00% | 0 | 5.52 ms | 9.99 ms | 14.77 ms | 38.19 ms | — | — | ✅ |
+| **TreeDB `durable_batched` (fsync)** | **39,369.1** | 589,079 | 1,457 | 0.25% | 0 | **1.53 ms** | **1.74 ms** | **4.37 ms** | **12.97 ms** | 32.3 | 128.6 MB | ✅ |
+| **TreeDB `relaxed_batched` (WAL, no fsync)** | **227,572.2** | 3,391,518 | 22,065 | 0.65% | 0 | **203 µs** | **772 µs** | **2.17 ms** | **3.76 ms** | 12.7 | 824.5 MB | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact values are `0.0000%`, `0.0000%`, `0.0000%`, `0.2467%`, and `0.6464%`).*
 
 *\*`tbperf_tigerbeetle_data` Docker volume was not wiped between `c=4` (1k accounts) and `c=64` (100k accounts), so total balance was `101e9` instead of `100e9` (exact `+1e9` leftover from the sanity run). Volume was wiped cleanly before `c=512` and `c=4096`.*
 
 ### `c=512`
 
-| Engine / Mode | TPS | Completed | Rejected | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| TigerBeetle | **11,194.5** | 167,918 | 0 | 0 | 32.42 ms | 49.79 ms | 443.97 ms | 494.40 ms | — | — | ✅ |
-| PostgreSQL `batched` | **21,316.4** | 319,127 | 619 | 0 | 19.30 ms | 29.63 ms | 50.43 ms | 72.54 ms | — | — | ✅ |
-| **TreeDB `durable_batched` (fsync)** | **128,181.8** | 1,911,720 | 11,007 | 0 | **4.17 ms** | **5.57 ms** | **8.28 ms** | **13.80 ms** | 494.3 | 128.5 MB | ✅ |
-| **TreeDB `relaxed_batched` (WAL, no fsync)** | **657,329.7** | 9,789,762 | 70,184 | 0 | **645 µs** | **883 µs** | **1.46 ms** | **4.38 ms** | 415.9 | 608.3 MB | ✅ |
+| Engine / Mode | TPS | Completed | Rejected | Rejected % | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| TigerBeetle | **11,194.5** | 167,918 | 0 | 0.00% | 0 | 32.42 ms | 49.79 ms | 443.97 ms | 494.40 ms | — | — | ✅ |
+| PostgreSQL `batched` | **21,316.4** | 319,127 | 619 | 0.19% | 0 | 19.30 ms | 29.63 ms | 50.43 ms | 72.54 ms | — | — | ✅ |
+| **TreeDB `durable_batched` (fsync)** | **128,181.8** | 1,911,720 | 11,007 | 0.57% | 0 | **4.17 ms** | **5.57 ms** | **8.28 ms** | **13.80 ms** | 494.3 | 128.5 MB | ✅ |
+| **TreeDB `relaxed_batched` (WAL, no fsync)** | **657,329.7** | 9,789,762 | 70,184 | 0.71% | 0 | **645 µs** | **883 µs** | **1.46 ms** | **4.38 ms** | 415.9 | 608.3 MB | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact values are `0.0000%`, `0.1936%`, `0.5725%`, and `0.7118%`).*
 
 ### `c=4096`
 
-| Engine / Mode | TPS | Completed | Rejected | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| PostgreSQL `batched` | **10,063.5** | 150,953 | 0 | 0 | 366.4 ms | 552.3 ms | 597.5 ms | 894.6 ms | — | — | ✅ |
-| TigerBeetle | **54,862.5** | 819,024 | 3,913 | 0 | 18.53 ms | 268.04 ms | 293.61 ms | 299.36 ms | — | — | ✅ |
-| **TreeDB `durable_batched` (fsync)** | **646,089.5** | 9,620,040 | 71,302 | 0 | **5.04 ms** | **8.36 ms** | **12.77 ms** | **25.50 ms** | 4,019.6 | 352.8 MB | ✅ |
-| **TreeDB `relaxed_batched` (WAL, no fsync)** | **938,710.3** | 13,977,074 | 103,581 | 0 | **3.59 ms** | **5.83 ms** | **7.82 ms** | **17.98 ms** | 3,243.6 | 460.6 MB | ✅ |
+| Engine / Mode | TPS | Completed | Rejected | Rejected % | Failed | p50 | p95 | p99 | p999 | Avg Batch | Disk | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PostgreSQL `batched` | **10,063.5** | 150,953 | 0 | 0.00% | 0 | 366.4 ms | 552.3 ms | 597.5 ms | 894.6 ms | — | — | ✅ |
+| TigerBeetle | **54,862.5** | 819,024 | 3,913 | 0.48% | 0 | 18.53 ms | 268.04 ms | 293.61 ms | 299.36 ms | — | — | ✅ |
+| **TreeDB `durable_batched` (fsync)** | **646,089.5** | 9,620,040 | 71,302 | 0.74% | 0 | **5.04 ms** | **8.36 ms** | **12.77 ms** | **25.50 ms** | 4,019.6 | 352.8 MB | ✅ |
+| **TreeDB `relaxed_batched` (WAL, no fsync)** | **938,710.3** | 13,977,074 | 103,581 | 0.74% | 0 | **3.59 ms** | **5.83 ms** | **7.82 ms** | **17.98 ms** | 3,243.6 | 460.6 MB | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact values are `0.0000%`, `0.4755%`, `0.7357%`, and `0.7356%`).*
 
 ### Throughput Scaling Overview (Durable Modes, TPS)
 
