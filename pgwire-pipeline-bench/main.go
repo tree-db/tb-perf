@@ -1,0 +1,630 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	modeMultiRow = "multi-row"
+	modePipeline = "pipeline"
+)
+
+func preparePipelineStmts(c *pgConn) error {
+	if c.prepared {
+		return nil
+	}
+	// Set deadline before buffering extended-query messages so bufio flushes cannot block indefinitely.
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
+	if err := c.writeParse("tx_begin", "BEGIN"); err != nil {
+		return err
+	}
+	if err := c.writeParse("tx_commit", "COMMIT"); err != nil {
+		return err
+	}
+	if err := c.writeParse("sel_bal", "SELECT balance FROM accounts WHERE id = $1 FOR UPDATE"); err != nil {
+		return err
+	}
+	if err := c.writeParse("upd_bal_add", "UPDATE accounts SET balance = balance + $1 WHERE id = $2"); err != nil {
+		return err
+	}
+	if err := c.writeParse("upd_bal_sub", "UPDATE accounts SET balance = balance - $1 WHERE id = $2"); err != nil {
+		return err
+	}
+	if err := c.writeParse("ins_tx", "INSERT INTO transfers (source_id, dest_id, amount) VALUES ($1, $2, $3)"); err != nil {
+		return err
+	}
+	if err := c.writeSync(); err != nil {
+		return err
+	}
+	if _, err := c.flushSync(); err != nil {
+		return err
+	}
+	c.prepared = true
+	return nil
+}
+
+func runMultiRowBatch(c *pgConn, batch []transfer) (completed, rejected uint64, ambiguous bool, err error) {
+	ids := sortedUniqueAccounts(batch)
+	if _, err = c.query("BEGIN"); err != nil {
+		return 0, 0, false, err
+	}
+	rows, err := c.query(buildSelectInSQL(ids))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	balances, err := parseIDBalanceRows(rows)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	plan, err := planBatch(batch, balances)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if writeSQL := buildBatchWriteSQL(plan); writeSQL != "" {
+		if _, err = c.query(writeSQL); err != nil {
+			return 0, 0, false, err
+		}
+	}
+	if _, err = c.query("COMMIT"); err != nil {
+		return 0, 0, c.broken, err
+	}
+	return uint64(len(plan.accepted)), plan.rejected, false, nil
+}
+
+func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, ambiguous bool, err error) {
+	if err = preparePipelineStmts(c); err != nil {
+		return 0, 0, false, err
+	}
+	ids := sortedUniqueAccounts(batch)
+
+	// Round 1: BEGIN + pipelined SELECT ... FOR UPDATE for all unique sorted accounts.
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	if err = c.writeBind("", "tx_begin", nil); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+		return 0, 0, false, err
+	}
+	if err = c.writeExecute("", 0); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+		return 0, 0, false, err
+	}
+	for _, id := range ids {
+		if err = c.writeBind("", "sel_bal", []string{strconv.FormatUint(id, 10)}); err != nil {
+			_ = c.conn.SetDeadline(time.Time{})
+			return 0, 0, false, err
+		}
+		if err = c.writeExecute("", 0); err != nil {
+			_ = c.conn.SetDeadline(time.Time{})
+			return 0, 0, false, err
+		}
+	}
+	if err = c.writeSync(); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
+		return 0, 0, false, err
+	}
+	res1, err := c.flushSync()
+	_ = c.conn.SetDeadline(time.Time{})
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(res1) != len(ids)+1 {
+		return 0, 0, false, fmt.Errorf("pipeline lock round returned %d results, expected %d", len(res1), len(ids)+1)
+	}
+	balances := make(map[uint64]int64, len(ids))
+	for i, id := range ids {
+		rows := res1[i+1]
+		if len(rows) == 0 || len(rows[0]) == 0 {
+			return 0, 0, false, fmt.Errorf("missing balance row for account %d", id)
+		}
+		bal, perr := strconv.ParseInt(strings.TrimSpace(rows[0][0]), 10, 64)
+		if perr != nil {
+			return 0, 0, false, fmt.Errorf("parse balance for account %d (%q): %w", id, rows[0][0], perr)
+		}
+		balances[id] = bal
+	}
+
+	plan, err := planBatch(batch, balances)
+	if err != nil {
+		return 0, 0, false, err
+	}
+
+	// Round 2: pipelined coalesced UPDATEs + INSERT transfers + COMMIT (1 Sync / 1 fsync epoch).
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
+	for _, id := range plan.sortedDeltaIDs {
+		d := plan.deltas[id]
+		stmt := "upd_bal_add"
+		mag := d
+		if d < 0 {
+			stmt = "upd_bal_sub"
+			mag = -d
+		}
+		if err = c.writeBind("", stmt, []string{strconv.FormatInt(mag, 10), strconv.FormatUint(id, 10)}); err != nil {
+			return 0, 0, false, err
+		}
+		if err = c.writeExecute("", 0); err != nil {
+			return 0, 0, false, err
+		}
+	}
+	for _, t := range plan.accepted {
+		if err = c.writeBind("", "ins_tx", []string{
+			strconv.FormatUint(t.src, 10),
+			strconv.FormatUint(t.dst, 10),
+			strconv.FormatInt(t.amt, 10),
+		}); err != nil {
+			return 0, 0, false, err
+		}
+		if err = c.writeExecute("", 0); err != nil {
+			return 0, 0, false, err
+		}
+	}
+	if err = c.writeBind("", "tx_commit", nil); err != nil {
+		return 0, 0, false, err
+	}
+	if err = c.writeExecute("", 0); err != nil {
+		return 0, 0, false, err
+	}
+	if err = c.writeSync(); err != nil {
+		return 0, 0, false, err
+	}
+	res2, err := c.flushSyncDetailed()
+	if err != nil {
+		return 0, 0, c.broken, err
+	}
+	if len(res2.tags) == 0 || !strings.EqualFold(strings.TrimSpace(res2.tags[len(res2.tags)-1]), "COMMIT") {
+		lastTag := ""
+		if len(res2.tags) > 0 {
+			lastTag = res2.tags[len(res2.tags)-1]
+		}
+		return 0, 0, false, fmt.Errorf("pipeline commit did not return COMMIT tag (got %q, tx_state=%q)", lastTag, string(res2.txState))
+	}
+	if res2.txState != 'I' {
+		return 0, 0, true, fmt.Errorf("pipeline commit ended with non-idle tx_state=%q", string(res2.txState))
+	}
+	return uint64(len(plan.accepted)), plan.rejected, false, nil
+}
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:15432", "PG wire host:port")
+	user := flag.String("user", "postgres", "PG user")
+	db := flag.String("db", "postgres", "PG database")
+	label := flag.String("label", "treedb_pgwire_pipeline", "Label for output")
+	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline")
+	batchSize := flag.Int("batch-size", 64, "Transfers per batched transaction/pipeline")
+	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers")
+	numAccounts := flag.Uint64("num-accounts", 1000, "Number of accounts")
+	zipf := flag.Float64("zipf", 1.0, "Zipfian exponent")
+	initialBalance := flag.Int64("initial-balance", 1000000, "Initial balance")
+	minAmount := flag.Int64("min-amount", 1, "Min amount")
+	maxAmount := flag.Int64("max-amount", 1000, "Max amount")
+	warmupSecs := flag.Int("warmup-secs", 5, "Warmup seconds")
+	testSecs := flag.Int("test-secs", 10, "Measurement seconds")
+	initSchema := flag.Bool("init", true, "Create schema and seed accounts")
+	resetSchema := flag.Bool("reset", false, "Allow dropping existing accounts/transfers tables during -init")
+	output := flag.String("output", "", "JSON output path")
+	flag.Parse()
+
+	if *mode != modeMultiRow && *mode != modePipeline {
+		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q or %q\n", *mode, modeMultiRow, modePipeline)
+		os.Exit(1)
+	}
+	if *batchSize <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -batch-size %d: must be >= 1\n", *batchSize)
+		os.Exit(1)
+	}
+	if *concurrency <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -concurrency %d: must be >= 1\n", *concurrency)
+		os.Exit(1)
+	}
+	if *numAccounts < 2 {
+		fmt.Fprintf(os.Stderr, "invalid -num-accounts %d: must be >= 2\n", *numAccounts)
+		os.Exit(1)
+	}
+	if *testSecs <= 0 {
+		fmt.Fprintf(os.Stderr, "invalid -test-secs %d: must be >= 1\n", *testSecs)
+		os.Exit(1)
+	}
+	if *warmupSecs < 0 {
+		fmt.Fprintf(os.Stderr, "invalid -warmup-secs %d: must be >= 0\n", *warmupSecs)
+		os.Exit(1)
+	}
+	if *minAmount <= 0 || *maxAmount < *minAmount || *maxAmount-*minAmount == math.MaxInt64 {
+		fmt.Fprintf(os.Stderr, "invalid amount range [%d, %d]: require 0 < min <= max and max-min < MaxInt64\n", *minAmount, *maxAmount)
+		os.Exit(1)
+	}
+	if *zipf < 0 || math.IsNaN(*zipf) || math.IsInf(*zipf, 0) {
+		fmt.Fprintf(os.Stderr, "invalid -zipf %v: must be finite and >= 0\n", *zipf)
+		os.Exit(1)
+	}
+	if *initialBalance < 0 || uint64(*initialBalance) > math.MaxInt64 / *numAccounts {
+		fmt.Fprintf(os.Stderr, "invalid -initial-balance %d for -num-accounts %d: total exceeds MaxInt64 or is negative\n", *initialBalance, *numAccounts)
+		os.Exit(1)
+	}
+	sampler, err := newZipfSampler(*numAccounts, *zipf)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid Zipf configuration: %v\n", err)
+		os.Exit(1)
+	}
+
+	if *initSchema {
+		c, err := dialPG(*addr, *user, *db)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dial init failed: %v\n", err)
+			os.Exit(1)
+		}
+		if *resetSchema {
+			if _, err := c.query("DROP TABLE IF EXISTS transfers"); err != nil {
+				c.close()
+				fmt.Fprintf(os.Stderr, "drop transfers failed: %v\n", err)
+				os.Exit(1)
+			}
+			if _, err := c.query("DROP TABLE IF EXISTS accounts"); err != nil {
+				c.close()
+				fmt.Fprintf(os.Stderr, "drop accounts failed: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		if _, err := c.query("CREATE TABLE accounts (id BIGINT PRIMARY KEY, balance BIGINT NOT NULL DEFAULT 0)"); err != nil {
+			c.close()
+			fmt.Fprintf(os.Stderr, "create accounts failed (pass -reset to drop existing tables): %v\n", err)
+			os.Exit(1)
+		}
+		if _, err := c.query("CREATE TABLE transfers (id BIGSERIAL PRIMARY KEY, source_id BIGINT NOT NULL, dest_id BIGINT NOT NULL, amount BIGINT NOT NULL)"); err != nil {
+			c.close()
+			fmt.Fprintf(os.Stderr, "create transfers failed (pass -reset to drop existing tables): %v\n", err)
+			os.Exit(1)
+		}
+		const chunk = 500
+		for start := uint64(1); start <= *numAccounts; start += chunk {
+			end := min(start+chunk-1, *numAccounts)
+			var sb strings.Builder
+			sb.WriteString("INSERT INTO accounts (id, balance) VALUES ")
+			for id := start; id <= end; id++ {
+				if id > start {
+					sb.WriteByte(',')
+				}
+				fmt.Fprintf(&sb, "(%d,%d)", id, *initialBalance)
+			}
+			if _, err := c.query(sb.String()); err != nil {
+				c.close()
+				fmt.Fprintf(os.Stderr, "seed accounts failed at %d: %v\n", start, err)
+				os.Exit(1)
+			}
+		}
+		c.close()
+	}
+
+	var stop, measure atomic.Bool
+	var completed, rejected, failed atomic.Uint64
+	var conflict40001, otherErrors, ambiguousCommits, reconnectErrors atomic.Uint64
+	var batchesCompleted, batchesFailed atomic.Uint64
+	var firstErrMu sync.Mutex
+	var firstErr string
+	recordErr := func(err error) {
+		firstErrMu.Lock()
+		if firstErr == "" && err != nil {
+			firstErr = err.Error()
+		}
+		firstErrMu.Unlock()
+	}
+
+	latBatchPerWorker := make([][]uint64, *concurrency)
+	latCompPerWorker := make([][]uint64, *concurrency)
+	latRejPerWorker := make([][]uint64, *concurrency)
+	latFailPerWorker := make([][]uint64, *concurrency)
+
+	var connsMu sync.Mutex
+	activeConns := make([]*pgConn, *concurrency)
+	readyCh := make(chan error, *concurrency)
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(*concurrency)
+
+	runBatch := runMultiRowBatch
+	if *mode == modePipeline {
+		runBatch = runPipelineBatch
+	}
+
+	for w := 0; w < *concurrency; w++ {
+		go func(workerID int) {
+			defer wg.Done()
+			c, err := dialPG(*addr, *user, *db)
+			if err != nil {
+				recordErr(err)
+				readyCh <- fmt.Errorf("worker %d connect failed: %w", workerID, err)
+				return
+			}
+			connsMu.Lock()
+			activeConns[workerID] = c
+			connsMu.Unlock()
+			defer func() {
+				connsMu.Lock()
+				activeConns[workerID] = nil
+				connsMu.Unlock()
+				if c != nil {
+					c.close()
+				}
+			}()
+			readyCh <- nil
+			<-startCh
+			if stop.Load() {
+				return
+			}
+
+			r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
+			localBatch := make([]uint64, 0, 1024)
+			localComp := make([]uint64, 0, 8192)
+			localRej := make([]uint64, 0, 1024)
+			localFail := make([]uint64, 0, 1024)
+			defer func() {
+				latBatchPerWorker[workerID] = localBatch
+				latCompPerWorker[workerID] = localComp
+				latRejPerWorker[workerID] = localRej
+				latFailPerWorker[workerID] = localFail
+			}()
+
+			rollbackOrReconnect := func() {
+				if c == nil || c.broken {
+					c = nil
+					connsMu.Lock()
+					activeConns[workerID] = nil
+					connsMu.Unlock()
+					if !stop.Load() {
+						if nc, derr := dialPG(*addr, *user, *db); derr == nil {
+							c = nc
+							connsMu.Lock()
+							activeConns[workerID] = c
+							connsMu.Unlock()
+						}
+					}
+					return
+				}
+				if _, rerr := c.query("ROLLBACK"); rerr != nil && c.broken {
+					c = nil
+					connsMu.Lock()
+					activeConns[workerID] = nil
+					connsMu.Unlock()
+				}
+			}
+
+			recordFailure := func(err error, count uint64, ambiguous bool, latUS uint64) {
+				if ambiguous {
+					ambiguousCommits.Add(1)
+					recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
+				} else {
+					recordErr(err)
+				}
+				if !measure.Load() {
+					return
+				}
+				batchesFailed.Add(1)
+				failed.Add(count)
+				if isConflict40001(err) {
+					conflict40001.Add(count)
+				} else {
+					otherErrors.Add(count)
+				}
+				for i := uint64(0); i < count; i++ {
+					localFail = append(localFail, latUS)
+				}
+			}
+
+			for !stop.Load() {
+				if c == nil || c.broken {
+					nc, derr := dialPG(*addr, *user, *db)
+					if derr != nil {
+						recordErr(derr)
+						if measure.Load() {
+							reconnectErrors.Add(1)
+						}
+						time.Sleep(10 * time.Millisecond)
+						continue
+					}
+					c = nc
+					connsMu.Lock()
+					if stop.Load() {
+						connsMu.Unlock()
+						c.close()
+						return
+					}
+					activeConns[workerID] = c
+					connsMu.Unlock()
+				}
+
+				batch := generateBatch(sampler, r, *batchSize, *minAmount, *maxAmount)
+				t0 := time.Now()
+				comp, rej, ambig, berr := runBatch(c, batch)
+				latUS := uint64(time.Since(t0).Microseconds())
+				if berr != nil {
+					recordFailure(berr, uint64(*batchSize), ambig, latUS)
+					rollbackOrReconnect()
+					continue
+				}
+				if measure.Load() {
+					batchesCompleted.Add(1)
+					completed.Add(comp)
+					rejected.Add(rej)
+					localBatch = append(localBatch, latUS)
+					for i := uint64(0); i < comp; i++ {
+						localComp = append(localComp, latUS)
+					}
+					for i := uint64(0); i < rej; i++ {
+						localRej = append(localRej, latUS)
+					}
+				}
+			}
+		}(w)
+	}
+
+	var startupErr error
+	for i := 0; i < *concurrency; i++ {
+		if err := <-readyCh; err != nil && startupErr == nil {
+			startupErr = err
+		}
+	}
+	if startupErr != nil {
+		stop.Store(true)
+		close(startCh)
+		wg.Wait()
+		fmt.Fprintf(os.Stderr, "startup aborted: %v\n", startupErr)
+		os.Exit(1)
+	}
+	close(startCh)
+
+	time.Sleep(time.Duration(*warmupSecs) * time.Second)
+	measure.Store(true)
+	time.Sleep(time.Duration(*testSecs) * time.Second)
+	measure.Store(false)
+	stop.Store(true)
+	doneCh := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(10 * time.Second):
+		connsMu.Lock()
+		for _, c := range activeConns {
+			if c != nil {
+				_ = c.conn.Close()
+			}
+		}
+		connsMu.Unlock()
+		<-doneCh
+	}
+
+	var latsBatch, latsComp, latsRej, latsFail []uint64
+	for _, l := range latBatchPerWorker {
+		latsBatch = append(latsBatch, l...)
+	}
+	for _, l := range latCompPerWorker {
+		latsComp = append(latsComp, l...)
+	}
+	for _, l := range latRejPerWorker {
+		latsRej = append(latsRej, l...)
+	}
+	for _, l := range latFailPerWorker {
+		latsFail = append(latsFail, l...)
+	}
+	latsTransfer := make([]uint64, 0, len(latsComp)+len(latsRej))
+	latsTransfer = append(latsTransfer, latsComp...)
+	latsTransfer = append(latsTransfer, latsRej...)
+
+	transferStats := computeLatencyStats(latsTransfer)
+	batchStats := computeLatencyStats(latsBatch)
+	compStats := computeLatencyStats(latsComp)
+	rejStats := computeLatencyStats(latsRej)
+	failStats := computeLatencyStats(latsFail)
+
+	expected := int64(*numAccounts) * *initialBalance
+	var observed int64
+	balanceOK := false
+	vc, err := dialPG(*addr, *user, *db)
+	if err != nil {
+		recordErr(fmt.Errorf("balance verify dial failed: %w", err))
+	} else {
+		rows, qerr := vc.query("SELECT SUM(balance) FROM accounts")
+		vc.close()
+		if qerr != nil {
+			recordErr(fmt.Errorf("balance verify query failed: %w", qerr))
+		} else {
+			obs, ok, verr := verifyBalanceValue(rows, expected)
+			if verr != nil {
+				recordErr(verr)
+			}
+			observed = obs
+			balanceOK = ok
+		}
+	}
+
+	comp := completed.Load()
+	rej := rejected.Load()
+	fail := failed.Load()
+	bc := batchesCompleted.Load()
+	bf := batchesFailed.Load()
+	rejPct, rejPctExact := computeRejectedPct(comp, rej)
+	tps := float64(comp+rej) / float64(*testSecs)
+
+	res := Result{
+		Label:              *label,
+		Mode:               *mode,
+		Addr:               *addr,
+		BatchSize:          *batchSize,
+		EffectiveBatchSize: effectiveBatchSize(comp+rej, bc),
+		Concurrency:        *concurrency,
+		NumAccounts:        *numAccounts,
+		Zipf:               *zipf,
+		WarmupSecs:         *warmupSecs,
+		TestSecs:           *testSecs,
+		TPS:                tps,
+		Completed:          comp,
+		Rejected:           rej,
+		RejectedPct:        rejPct,
+		RejectedPctExact:   rejPctExact,
+		Failed:             fail,
+		Conflict40001:      conflict40001.Load(),
+		OtherErrors:        otherErrors.Load(),
+		AmbiguousCommits:   ambiguousCommits.Load(),
+		ReconnectErrors:    reconnectErrors.Load(),
+		BatchesCompleted:   bc,
+		BatchesFailed:      bf,
+		LatencyP50US:       transferStats.P50US,
+		LatencyP95US:       transferStats.P95US,
+		LatencyP99US:       transferStats.P99US,
+		LatencyP999US:      transferStats.P999US,
+		LatencyPerTransfer: transferStats,
+		LatencyPerBatch:    batchStats,
+		LatencyCommitted:   compStats,
+		LatencyRejected:    rejStats,
+		LatencyFailed:      failStats,
+		BalanceVerified:    balanceOK,
+		ObservedBalanceSum: observed,
+		ExpectedBalanceSum: expected,
+		FirstError:         firstErr,
+	}
+
+	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+		res.Label, res.Mode, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
+		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
+		res.Failed, res.Conflict40001, res.OtherErrors, res.AmbiguousCommits,
+		res.BatchesCompleted, res.BatchesFailed,
+		res.LatencyPerTransfer.P50US, res.LatencyPerTransfer.P95US, res.LatencyPerTransfer.P99US, res.LatencyPerTransfer.P999US,
+		res.LatencyPerBatch.P50US, res.LatencyPerBatch.P95US, res.LatencyPerBatch.P99US, res.LatencyPerBatch.P999US,
+		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum)
+	if res.FirstError != "" {
+		fmt.Printf("  first_error: %s\n", res.FirstError)
+	}
+
+	if *output != "" {
+		if err := os.MkdirAll(filepath.Dir(*output), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "mkdir for %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
+		data, err := json.MarshalIndent(res, "", "  ")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "marshal json for %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*output, data, 0o644); err != nil {
+			fmt.Fprintf(os.Stderr, "write json to %s failed: %v\n", *output, err)
+			os.Exit(1)
+		}
+	}
+	if !res.BalanceVerified {
+		fmt.Fprintf(os.Stderr, "balance verification FAILED: observed=%d expected=%d err=%s\n",
+			res.ObservedBalanceSum, res.ExpectedBalanceSum, res.FirstError)
+		os.Exit(1)
+	}
+}
