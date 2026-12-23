@@ -87,6 +87,8 @@ type Result struct {
 	BatchSize          int          `json:"batch_size"`
 	EffectiveBatchSize float64      `json:"effective_batch_size"`
 	Concurrency        int          `json:"concurrency"`
+	PoolConns          int          `json:"pool_conns,omitempty"`
+	BatchLingerUS      int64        `json:"batch_linger_us,omitempty"`
 	NumAccounts        uint64       `json:"num_accounts"`
 	Zipf               float64      `json:"zipf"`
 	WarmupSecs         int          `json:"warmup_secs"`

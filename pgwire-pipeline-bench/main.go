@@ -19,7 +19,52 @@ const (
 	modeMultiRow = "multi-row"
 	modePipeline = "pipeline"
 	modeValues   = "values"
+	modeBatcher  = "batcher"
 )
+
+func computeResultCheckBalances(mode string, checkBalances bool) bool {
+	return checkBalances || (mode != modeValues && mode != modeBatcher)
+}
+
+func formatModeLabel(res Result) string {
+	switch res.Mode {
+	case modeValues:
+		return fmt.Sprintf("%s check_balances=%v", res.Mode, res.CheckBalances)
+	case modeBatcher:
+		return fmt.Sprintf("%s check_balances=%v pool=%d linger=%dus", res.Mode, res.CheckBalances, res.PoolConns, res.BatchLingerUS)
+	default:
+		return res.Mode
+	}
+}
+
+func rollbackOrReconnect(c *pgConn, slot int, activeConns []*pgConn, connsMu *sync.Mutex, stop *atomic.Bool, dial func() (*pgConn, error)) *pgConn {
+	if c == nil || c.broken {
+		connsMu.Lock()
+		activeConns[slot] = nil
+		connsMu.Unlock()
+		if !stop.Load() {
+			if nc, derr := dial(); derr == nil {
+				connsMu.Lock()
+				if stop.Load() {
+					connsMu.Unlock()
+					nc.close()
+					return nil
+				}
+				activeConns[slot] = nc
+				connsMu.Unlock()
+				return nc
+			}
+		}
+		return nil
+	}
+	if _, rerr := c.query("ROLLBACK"); rerr != nil && c.broken {
+		connsMu.Lock()
+		activeConns[slot] = nil
+		connsMu.Unlock()
+		return nil
+	}
+	return c
+}
 
 func preparePipelineStmts(c *pgConn) error {
 	if c.prepared {
@@ -85,10 +130,15 @@ func runMultiRowBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 }
 
 func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed, rejected uint64, ambiguous bool, err error) {
+	comp, rej, _, ambig, err := runValuesBatchWithMask(c, batch, checkBalances)
+	return comp, rej, ambig, err
+}
+
+func runValuesBatchWithMask(c *pgConn, batch []transfer, checkBalances bool) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
 	if !checkBalances {
 		deltas, sortedIDs, cerr := coalesceBatchDeltas(batch)
 		if cerr != nil {
-			return 0, 0, false, cerr
+			return 0, 0, nil, false, cerr
 		}
 		plan := planBatchResult{
 			accepted:       batch,
@@ -97,7 +147,7 @@ func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed,
 		}
 		writeSQL := buildValuesBatchWriteSQL(plan)
 		if writeSQL == "" {
-			return 0, 0, false, nil
+			return 0, 0, nil, false, nil
 		}
 		qr, qerr := c.queryDetailed("BEGIN; " + writeSQL + "; COMMIT")
 		if qerr != nil {
@@ -106,50 +156,50 @@ func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed,
 			if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
 				if len(sortedIDs) > 0 {
 					if updated, ok := parseUpdateTagCount(qr.tags); ok && updated != uint64(len(sortedIDs)) {
-						return 0, 0, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
+						return 0, 0, nil, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
 					}
 				}
-				return uint64(len(batch)), 0, false, nil
+				return uint64(len(batch)), 0, nil, false, nil
 			}
 			ambig := c.broken && !isServerPGError(qerr)
-			return 0, 0, ambig, qerr
+			return 0, 0, nil, ambig, qerr
 		}
 		if len(sortedIDs) > 0 {
 			if updated, ok := parseUpdateTagCount(qr.tags); ok && updated != uint64(len(sortedIDs)) {
-				return 0, 0, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
+				return 0, 0, nil, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
 			}
 		}
-		return uint64(len(batch)), 0, false, nil
+		return uint64(len(batch)), 0, nil, false, nil
 	}
 
 	ids := sortedUniqueAccounts(batch)
 	if _, err = c.query("BEGIN"); err != nil {
-		return 0, 0, false, err
+		return 0, 0, nil, false, err
 	}
 	rows, err := c.query(buildSelectInSQL(ids))
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, nil, false, err
 	}
 	balances, err := parseIDBalanceRows(rows)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, nil, false, err
 	}
 	plan, err := planBatch(batch, balances)
 	if err != nil {
-		return 0, 0, false, err
+		return 0, 0, nil, false, err
 	}
 	if writeSQL := buildValuesBatchWriteSQL(plan); writeSQL != "" {
 		if _, err = c.query(writeSQL); err != nil {
-			return 0, 0, false, err
+			return 0, 0, nil, false, err
 		}
 	}
 	if qr, qerr := c.queryDetailed("COMMIT"); qerr != nil {
 		if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
-			return uint64(len(plan.accepted)), plan.rejected, false, nil
+			return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
 		}
-		return 0, 0, c.broken && !isServerPGError(qerr), qerr
+		return 0, 0, nil, c.broken && !isServerPGError(qerr), qerr
 	}
-	return uint64(len(plan.accepted)), plan.rejected, false, nil
+	return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
 }
 
 func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, ambiguous bool, err error) {
@@ -269,10 +319,12 @@ func main() {
 	user := flag.String("user", "postgres", "PG user")
 	db := flag.String("db", "postgres", "PG database")
 	label := flag.String("label", "treedb_pgwire_pipeline", "Label for output")
-	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline | values")
-	checkBalances := flag.Bool("check-balances", true, "Check source balances with SELECT ... FOR UPDATE before writes (applies to -mode values)")
+	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline | values | batcher")
+	checkBalances := flag.Bool("check-balances", true, "Check source balances with SELECT ... FOR UPDATE before writes (applies to -mode values and -mode batcher)")
 	batchSize := flag.Int("batch-size", 64, "Transfers per batched transaction/pipeline")
-	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers")
+	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers (caller goroutines in -mode batcher)")
+	poolConns := flag.Int("pool-conns", 4, "Persistent backend SQL connections for -mode batcher")
+	batchLinger := flag.Duration("batch-linger", 100*time.Microsecond, "Max linger wait for partial batches in -mode batcher (0 disables linger)")
 	numAccounts := flag.Uint64("num-accounts", 1000, "Number of accounts")
 	zipf := flag.Float64("zipf", 1.0, "Zipfian exponent")
 	initialBalance := flag.Int64("initial-balance", 1000000, "Initial balance")
@@ -285,8 +337,8 @@ func main() {
 	output := flag.String("output", "", "JSON output path")
 	flag.Parse()
 
-	if *mode != modeMultiRow && *mode != modePipeline && *mode != modeValues {
-		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q, %q, or %q\n", *mode, modeMultiRow, modePipeline, modeValues)
+	if *mode != modeMultiRow && *mode != modePipeline && *mode != modeValues && *mode != modeBatcher {
+		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q, %q, %q, or %q\n", *mode, modeMultiRow, modePipeline, modeValues, modeBatcher)
 		os.Exit(1)
 	}
 	if *batchSize <= 0 {
@@ -295,6 +347,14 @@ func main() {
 	}
 	if *concurrency <= 0 {
 		fmt.Fprintf(os.Stderr, "invalid -concurrency %d: must be >= 1\n", *concurrency)
+		os.Exit(1)
+	}
+	if *poolConns < 1 {
+		fmt.Fprintf(os.Stderr, "invalid -pool-conns %d: must be >= 1\n", *poolConns)
+		os.Exit(1)
+	}
+	if *batchLinger < 0 {
+		fmt.Fprintf(os.Stderr, "invalid -batch-linger %s: must be >= 0\n", *batchLinger)
 		os.Exit(1)
 	}
 	if *numAccounts < 2 {
@@ -389,198 +449,291 @@ func main() {
 		firstErrMu.Unlock()
 	}
 
-	latBatchPerWorker := make([][]uint64, *concurrency)
+	var latBatchPerWorker [][]uint64
 	latCompPerWorker := make([][]uint64, *concurrency)
 	latRejPerWorker := make([][]uint64, *concurrency)
 	latFailPerWorker := make([][]uint64, *concurrency)
 
-	var connsMu sync.Mutex
-	activeConns := make([]*pgConn, *concurrency)
-	readyCh := make(chan error, *concurrency)
-	startCh := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(*concurrency)
-
-	runBatch := runMultiRowBatch
-	switch *mode {
-	case modePipeline:
-		runBatch = runPipelineBatch
-	case modeValues:
-		cb := *checkBalances
-		runBatch = func(c *pgConn, batch []transfer) (uint64, uint64, bool, error) {
-			return runValuesBatch(c, batch, cb)
-		}
+	dial := func() (*pgConn, error) {
+		return dialPG(*addr, *user, *db)
 	}
 
-	for w := 0; w < *concurrency; w++ {
-		go func(workerID int) {
-			defer wg.Done()
-			c, err := dialPG(*addr, *user, *db)
-			if err != nil {
-				recordErr(err)
-				readyCh <- fmt.Errorf("worker %d connect failed: %w", workerID, err)
-				return
-			}
-			connsMu.Lock()
-			activeConns[workerID] = c
-			connsMu.Unlock()
-			defer func() {
-				connsMu.Lock()
-				activeConns[workerID] = nil
-				connsMu.Unlock()
-				if c != nil {
-					c.close()
-				}
-			}()
-			readyCh <- nil
-			<-startCh
-			if stop.Load() {
-				return
-			}
+	if *mode == modeBatcher {
+		b := newMicroBatcher(batcherConfig{
+			poolConns:     *poolConns,
+			batchSize:     *batchSize,
+			maxCallers:    *concurrency,
+			linger:        *batchLinger,
+			checkBalances: *checkBalances,
+			dial:          dial,
+			runBatch:      runValuesBatchWithMask,
+			metrics: batcherMetrics{
+				measure:            &measure,
+				stop:               &stop,
+				completed:          &completed,
+				rejected:           &rejected,
+				failed:             &failed,
+				conflict40001:      &conflict40001,
+				backpressureErrors: &backpressureErrors,
+				otherErrors:        &otherErrors,
+				ambiguousCommits:   &ambiguousCommits,
+				reconnectErrors:    &reconnectErrors,
+				batchesCompleted:   &batchesCompleted,
+				batchesFailed:      &batchesFailed,
+				recordErr:          recordErr,
+			},
+		})
 
-			r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
-			localBatch := make([]uint64, 0, 1024)
-			localComp := make([]uint64, 0, 8192)
-			localRej := make([]uint64, 0, 1024)
-			localFail := make([]uint64, 0, 1024)
-			defer func() {
-				latBatchPerWorker[workerID] = localBatch
-				latCompPerWorker[workerID] = localComp
-				latRejPerWorker[workerID] = localRej
-				latFailPerWorker[workerID] = localFail
-			}()
+		readyCh := make(chan error, *poolConns)
+		startCh := make(chan struct{})
+		var flusherWG, callerWG sync.WaitGroup
+		flusherWG.Add(*poolConns)
+		for s := 0; s < *poolConns; s++ {
+			go b.runFlusher(s, readyCh, startCh, &flusherWG)
+		}
 
-			rollbackOrReconnect := func() {
-				if c == nil || c.broken {
-					c = nil
-					connsMu.Lock()
-					activeConns[workerID] = nil
-					connsMu.Unlock()
-					if !stop.Load() {
-						if nc, derr := dialPG(*addr, *user, *db); derr == nil {
-							c = nc
-							connsMu.Lock()
-							activeConns[workerID] = c
-							connsMu.Unlock()
-						}
-					}
+		var startupErr error
+		for i := 0; i < *poolConns; i++ {
+			if err := <-readyCh; err != nil && startupErr == nil {
+				startupErr = err
+			}
+		}
+		if startupErr != nil {
+			stop.Store(true)
+			b.close()
+			close(startCh)
+			flusherWG.Wait()
+			fmt.Fprintf(os.Stderr, "startup aborted: %v\n", startupErr)
+			os.Exit(1)
+		}
+
+		callerWG.Add(*concurrency)
+		for w := 0; w < *concurrency; w++ {
+			go func(workerID int) {
+				defer callerWG.Done()
+				<-startCh
+				if stop.Load() {
 					return
 				}
-				if _, rerr := c.query("ROLLBACK"); rerr != nil && c.broken {
-					c = nil
-					connsMu.Lock()
-					activeConns[workerID] = nil
-					connsMu.Unlock()
-				}
-			}
-
-			recordFailure := func(err error, count uint64, ambiguous bool, latUS uint64) {
-				if ambiguous {
-					ambiguousCommits.Add(1)
-					recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
-				} else {
-					recordErr(err)
-				}
-				if !measure.Load() {
-					return
-				}
-				batchesFailed.Add(1)
-				failed.Add(count)
-				if isConflict40001(err) {
-					conflict40001.Add(count)
-				} else if isBackpressureErr(err) {
-					backpressureErrors.Add(count)
-				} else {
-					otherErrors.Add(count)
-				}
-				for i := uint64(0); i < count; i++ {
-					localFail = append(localFail, latUS)
-				}
-			}
-
-			for !stop.Load() {
-				if c == nil || c.broken {
-					nc, derr := dialPG(*addr, *user, *db)
-					if derr != nil {
-						recordErr(derr)
-						if measure.Load() {
-							reconnectErrors.Add(1)
-						}
-						time.Sleep(10 * time.Millisecond)
+				r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
+				req := &batchReq{done: make(chan struct{}, 1)}
+				span := *maxAmount - *minAmount + 1
+				localComp := make([]uint64, 0, 1024)
+				localRej := make([]uint64, 0, 256)
+				localFail := make([]uint64, 0, 256)
+				defer func() {
+					latCompPerWorker[workerID] = localComp
+					latRejPerWorker[workerID] = localRej
+					latFailPerWorker[workerID] = localFail
+				}()
+				for !stop.Load() {
+					src, dst := sampler.samplePair(r)
+					req.tx = transfer{src: src, dst: dst, amt: *minAmount + r.Int64N(span)}
+					t0 := time.Now()
+					b.submit(req)
+					if !req.measured {
 						continue
 					}
-					c = nc
+					latUS := uint64(time.Since(t0).Microseconds())
+					switch req.outcome {
+					case outcomeCompleted:
+						localComp = append(localComp, latUS)
+					case outcomeRejected:
+						localRej = append(localRej, latUS)
+					case outcomeFailed:
+						localFail = append(localFail, latUS)
+					}
+				}
+			}(w)
+		}
+
+		close(startCh)
+		time.Sleep(time.Duration(*warmupSecs) * time.Second)
+		measure.Store(true)
+		time.Sleep(time.Duration(*testSecs) * time.Second)
+		measure.Store(false)
+		stop.Store(true)
+		b.close()
+
+		doneCh := make(chan struct{})
+		go func() {
+			callerWG.Wait()
+			flusherWG.Wait()
+			close(doneCh)
+		}()
+		select {
+		case <-doneCh:
+		case <-time.After(10 * time.Second):
+			b.forceCloseConns()
+			<-doneCh
+		}
+		latBatchPerWorker = b.latBatchPerFlusher
+	} else {
+		latBatchPerWorker = make([][]uint64, *concurrency)
+		var connsMu sync.Mutex
+		activeConns := make([]*pgConn, *concurrency)
+		readyCh := make(chan error, *concurrency)
+		startCh := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(*concurrency)
+
+		runBatch := runMultiRowBatch
+		switch *mode {
+		case modePipeline:
+			runBatch = runPipelineBatch
+		case modeValues:
+			cb := *checkBalances
+			runBatch = func(c *pgConn, batch []transfer) (uint64, uint64, bool, error) {
+				return runValuesBatch(c, batch, cb)
+			}
+		}
+
+		for w := 0; w < *concurrency; w++ {
+			go func(workerID int) {
+				defer wg.Done()
+				c, err := dial()
+				if err != nil {
+					recordErr(err)
+					readyCh <- fmt.Errorf("worker %d connect failed: %w", workerID, err)
+					return
+				}
+				connsMu.Lock()
+				activeConns[workerID] = c
+				connsMu.Unlock()
+				defer func() {
 					connsMu.Lock()
-					if stop.Load() {
-						connsMu.Unlock()
+					activeConns[workerID] = nil
+					connsMu.Unlock()
+					if c != nil {
 						c.close()
+					}
+				}()
+				readyCh <- nil
+				<-startCh
+				if stop.Load() {
+					return
+				}
+
+				r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano())+uint64(workerID)*1315423911, uint64(workerID+1)))
+				localBatch := make([]uint64, 0, 1024)
+				localComp := make([]uint64, 0, 8192)
+				localRej := make([]uint64, 0, 1024)
+				localFail := make([]uint64, 0, 1024)
+				defer func() {
+					latBatchPerWorker[workerID] = localBatch
+					latCompPerWorker[workerID] = localComp
+					latRejPerWorker[workerID] = localRej
+					latFailPerWorker[workerID] = localFail
+				}()
+
+				recordFailure := func(err error, count uint64, ambiguous bool, latUS uint64) {
+					if ambiguous {
+						ambiguousCommits.Add(1)
+						recordErr(fmt.Errorf("ambiguous COMMIT outcome on wire error: %w", err))
+					} else {
+						recordErr(err)
+					}
+					if !measure.Load() {
 						return
 					}
-					activeConns[workerID] = c
-					connsMu.Unlock()
-				}
-
-				batch := generateBatch(sampler, r, *batchSize, *minAmount, *maxAmount)
-				t0 := time.Now()
-				comp, rej, ambig, berr := runBatch(c, batch)
-				latUS := uint64(time.Since(t0).Microseconds())
-				if berr != nil {
-					recordFailure(berr, uint64(*batchSize), ambig, latUS)
-					rollbackOrReconnect()
-					continue
-				}
-				if measure.Load() {
-					batchesCompleted.Add(1)
-					completed.Add(comp)
-					rejected.Add(rej)
-					localBatch = append(localBatch, latUS)
-					for i := uint64(0); i < comp; i++ {
-						localComp = append(localComp, latUS)
+					batchesFailed.Add(1)
+					failed.Add(count)
+					if isConflict40001(err) {
+						conflict40001.Add(count)
+					} else if isBackpressureErr(err) {
+						backpressureErrors.Add(count)
+					} else {
+						otherErrors.Add(count)
 					}
-					for i := uint64(0); i < rej; i++ {
-						localRej = append(localRej, latUS)
+					for i := uint64(0); i < count; i++ {
+						localFail = append(localFail, latUS)
 					}
 				}
-			}
-		}(w)
-	}
 
-	var startupErr error
-	for i := 0; i < *concurrency; i++ {
-		if err := <-readyCh; err != nil && startupErr == nil {
-			startupErr = err
+				for !stop.Load() {
+					if c == nil || c.broken {
+						nc, derr := dial()
+						if derr != nil {
+							recordErr(derr)
+							if measure.Load() {
+								reconnectErrors.Add(1)
+							}
+							time.Sleep(10 * time.Millisecond)
+							continue
+						}
+						c = nc
+						connsMu.Lock()
+						if stop.Load() {
+							connsMu.Unlock()
+							c.close()
+							return
+						}
+						activeConns[workerID] = c
+						connsMu.Unlock()
+					}
+
+					batch := generateBatch(sampler, r, *batchSize, *minAmount, *maxAmount)
+					t0 := time.Now()
+					comp, rej, ambig, berr := runBatch(c, batch)
+					latUS := uint64(time.Since(t0).Microseconds())
+					if berr != nil {
+						recordFailure(berr, uint64(*batchSize), ambig, latUS)
+						c = rollbackOrReconnect(c, workerID, activeConns, &connsMu, &stop, dial)
+						continue
+					}
+					if measure.Load() {
+						batchesCompleted.Add(1)
+						completed.Add(comp)
+						rejected.Add(rej)
+						localBatch = append(localBatch, latUS)
+						for i := uint64(0); i < comp; i++ {
+							localComp = append(localComp, latUS)
+						}
+						for i := uint64(0); i < rej; i++ {
+							localRej = append(localRej, latUS)
+						}
+					}
+				}
+			}(w)
 		}
-	}
-	if startupErr != nil {
-		stop.Store(true)
+
+		var startupErr error
+		for i := 0; i < *concurrency; i++ {
+			if err := <-readyCh; err != nil && startupErr == nil {
+				startupErr = err
+			}
+		}
+		if startupErr != nil {
+			stop.Store(true)
+			close(startCh)
+			wg.Wait()
+			fmt.Fprintf(os.Stderr, "startup aborted: %v\n", startupErr)
+			os.Exit(1)
+		}
 		close(startCh)
-		wg.Wait()
-		fmt.Fprintf(os.Stderr, "startup aborted: %v\n", startupErr)
-		os.Exit(1)
-	}
-	close(startCh)
 
-	time.Sleep(time.Duration(*warmupSecs) * time.Second)
-	measure.Store(true)
-	time.Sleep(time.Duration(*testSecs) * time.Second)
-	measure.Store(false)
-	stop.Store(true)
-	doneCh := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(doneCh)
-	}()
-	select {
-	case <-doneCh:
-	case <-time.After(10 * time.Second):
-		connsMu.Lock()
-		for _, c := range activeConns {
-			if c != nil {
-				_ = c.conn.Close()
+		time.Sleep(time.Duration(*warmupSecs) * time.Second)
+		measure.Store(true)
+		time.Sleep(time.Duration(*testSecs) * time.Second)
+		measure.Store(false)
+		stop.Store(true)
+		doneCh := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(doneCh)
+		}()
+		select {
+		case <-doneCh:
+		case <-time.After(10 * time.Second):
+			connsMu.Lock()
+			for _, c := range activeConns {
+				if c != nil {
+					_ = c.conn.Close()
+				}
 			}
+			connsMu.Unlock()
+			<-doneCh
 		}
-		connsMu.Unlock()
-		<-doneCh
 	}
 
 	var latsBatch, latsComp, latsRej, latsFail []uint64
@@ -635,14 +788,23 @@ func main() {
 	rejPct, rejPctExact := computeRejectedPct(comp, rej)
 	tps := float64(comp+rej) / float64(*testSecs)
 
+	var poolConnsOut int
+	var batchLingerUSOut int64
+	if *mode == modeBatcher {
+		poolConnsOut = *poolConns
+		batchLingerUSOut = batchLinger.Microseconds()
+	}
+
 	res := Result{
 		Label:              *label,
 		Mode:               *mode,
-		CheckBalances:      *checkBalances || *mode != modeValues,
+		CheckBalances:      computeResultCheckBalances(*mode, *checkBalances),
 		Addr:               *addr,
 		BatchSize:          *batchSize,
 		EffectiveBatchSize: effectiveBatchSize(comp+rej, bc),
 		Concurrency:        *concurrency,
+		PoolConns:          poolConnsOut,
+		BatchLingerUS:      batchLingerUSOut,
 		NumAccounts:        *numAccounts,
 		Zipf:               *zipf,
 		WarmupSecs:         *warmupSecs,
@@ -675,10 +837,7 @@ func main() {
 		FirstError:         firstErr,
 	}
 
-	modeLabel := res.Mode
-	if res.Mode == modeValues {
-		modeLabel = fmt.Sprintf("%s check_balances=%v", res.Mode, res.CheckBalances)
-	}
+	modeLabel := formatModeLabel(res)
 	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
 		res.Label, modeLabel, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
 		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
