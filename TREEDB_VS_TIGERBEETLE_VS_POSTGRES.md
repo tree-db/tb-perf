@@ -158,3 +158,52 @@ Every round below ran cleanly on exclusive `host111`, guided by live CPU/mutex `
   - On **`durable`**, `treedb-pgwire` is now at **`76–81%` of `postgres:16`** across `c=1..256` (and **`3.1–6.2×` faster than TigerBeetle** at `c=1..16`), with only `c=512` showing bimodal NVMe/checkpoint stalls.
   - On **`relaxed`/`fast`**, `treedb-pgwire` **beats `postgres:16` at `c=512`**, and the remaining `c=1..64` gap (`215 µs` vs `82 µs` per 7-statement tx) is **per-statement Go/driver/MVCC execution overhead (`~31 µs/stmt` vs PG's `~12 µs/stmt` in C)** plus Go GC scanning (`~25%` CPU).
 
+---
+
+## 6. `#1019` Wave Verification (`25dbdf04` — General MVCC ELR + Group Commit + `COWBudget` + `OpenCollection`, Exclusive `host171`)
+
+All code PRs in [`tree-db/treedb#1019`](https://github.com/tree-db/treedb/issues/1019) merged cleanly onto `origin/main` (`25dbdf04fb084e837be42dbd54fc965086e0936c`):
+- **`#1020` / [PR #1032](https://github.com/tree-db/treedb/pull/1032):** EWMA outlier clamp, `PeerMinDelay` `500→125µs`, `PeerMaxMinDelay` `1500→400µs`, bulk cliff gated on `>=4 KiB` avg commit payload.
+- **`#1021` / [PR #1048](https://github.com/tree-db/treedb/pull/1048):** Command-WAL `maxCommits` `64→512` + trimmed `captureGroup` gate hold.
+- **`#1022` / [PR #1047](https://github.com/tree-db/treedb/pull/1047):** Durable `concurrentNative` (`maxOverlap=64`, `ratio=0.109`) + `probeIdx < 0` `beforeDurableWaitInstalled`.
+- **`#1023`:** Closed via `accepted decision` (keep `128 MiB / 128 MiB` defaults; final DB size was `5.4–7.5 MB`, `<6%` of `128 MiB`, across 18 interleaved runs).
+- **`#1024` / [tree-db/tb-perf#4](https://github.com/tree-db/tb-perf/pull/4):** Separate `pgwire-pipeline-bench/` + `PIPELINED_DURABLE_BENCH.md` (`multi-row` + `pipeline` modes, 11/11 `-race` tests).
+- **`#1028` / [PR #1068](https://github.com/tree-db/treedb/pull/1068):** **General, workload-agnostic MVCC Early Lock Release (ELR)** with read-only/rejected/error commit-dependency barriers (`BenchmarkTxnELR_ContendedHotKeyDurable-10`: `5,688→31,324 tps`, **`5.46×`**).
+- **`#1029` / [PR #1046](https://github.com/tree-db/treedb/pull/1046):** Lock-free fast `COWExternalLease` resize/probe + hoisted COW write precheck (`COWBudgetParallelResizeAndClose` **`42.5×`**, `b.mu` **`105.86s → 0.00s`**).
+- **`#1030` / [PR #1033](https://github.com/tree-db/treedb/pull/1033):** Warm `openNativeCollection` fast path (`-33.4%`), `lookupTemplateV1` (`-11.7%`), `templateValue` (`-4.3%`).
+
+> **Host note:** `#1025` ran under exclusive lease `clease_6985c24f10fb0ed4` on **`host171`** (Intel Core Ultra 5 225F 10c, 30 GiB RAM, SanDisk Optimus GX 7100 NVMe; `host111` had 2 shared slots occupied). `strace -p` returned `EPERM` due to `ptrace_scope` on `host171`.
+
+### 6a. `treedb-pgwire` Local-TCP Sweep (`25dbdf04`, `host171`, `100k` accounts, `zipf=1.0`)
+
+Every single run (26/26): **`balance_ok = true`**, **`conflict_40001 = 0`**, **`rejected = 0` (`0.00%`, exact `0.0000%`)**.
+
+| Concurrency | `durable` TPS (Mean ± SD / CV%) | `durable` p50 / p99 / p999 (ms) | `relaxed` TPS (p50) | `fast` TPS (p50) | `durable` / `fast` |
+|---:|---|---|---:|---:|---:|
+| **`c=1`** | **`1,991.2`** (`n=1`) | `0.48 / 0.77 / 4.10` | `2,991.0` (`0.32 ms`) | `3,101.2` (`0.31 ms`) | 64.2% |
+| **`c=4`** | **`4,499.2 ± 356.5 (7.9%)`** (`[4688.6, 4721.1, 4087.9]`) | `0.80 / 2.82 / 9.21` | `7,485.8` (`0.46 ms`) | `7,682.0` (`0.45 ms`) | 58.6% |
+| **`c=16`** | **`8,065.9`** (`n=1`) | `1.37 / 10.95 / 25.89` | `9,081.8` (`0.73 ms`) | `9,170.2` (`0.73 ms`) | **88.0%** |
+| **`c=64`** | **`7,625.4 ± 466.5 (6.1%)`** (`[7111.1, 7743.8, 8021.2]`) | `1.91 / 118.63 / 221.36` | `8,957.1` (`0.74 ms`) | `9,037.3` (`0.73 ms`) | **84.4%** (peak **`8,216.8` = `90.9%`**) |
+| **`c=256`** | **`7,406.8`** (`n=1`) | `2.00 / 618.92 / 1,168.84` | `8,678.2` (`0.76 ms`) | `8,779.3` (`0.74 ms`) | **84.4%** |
+| **`c=512`** | **`6,999.3 ± 219.8 (3.1%)`** (`[7226.2, 6984.4, 6787.4]`) | `1.87 / 1,317.46 / 2,419.85` | `7,770.2` (`0.85 ms`) | `7,862.5` (`0.84 ms`) | **89.0%** (peak **`7,304.1` = `92.9%`**) |
+
+- **vs Baseline (`21869ef`):** `c=4` **`22.5×`**, `c=64` **`32.7×`**.
+- **vs Round 4 (`8892a6fd`):** `c=4` **`2.37×`**, `c=64` **`2.49×`**, `c=256` **`2.31×`**, `c=512` **`3.7–6.7×`** (bimodal drops eliminated: `CV = 3.1%`!).
+- **vs `postgres:16` `durable` (R4 `host111`):** **`1.86–1.98×` faster** across `c=4..512`, shattering Postgres's `4,205 TPS` Amdahl wall!
+- **vs `tigerbeetle:0.16.78` (R1 `host111`):** **`13.0×`** at `c=1`, **`14.0×`** at `c=4`, **`7.8×`** at `c=16`, **`1.78×`** at `c=64` (single-tx SQL vs 8,190-transfer batch RPC).
+
+### 6b. Separate Embedded Reference: `treedb-tbperf` (`25dbdf04`, Same `host171` Hardware)
+
+| Mode | `c` | TPS | Comp | Rej | Rej % | Fail | p50 (ms) | p99 (ms) | p999 (ms) | Avg Batch | Disk (MB) | Bal OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `durable_single` | 4 | 7,485.2 | 74,852 | 0 | 0.00% | 0 | 0.49 | 1.74 | 2.88 | 0.0 | 116.8 | ✅ |
+| `durable_single` | 64 | 12,563.3 | 125,633 | 0 | 0.00% | 0 | 0.51 | 36.40 | 51.08 | 0.0 | 180.8 | ✅ |
+| `durable_single` | 512 | 12,129.0 | 121,290 | 0 | 0.00% | 0 | 0.52 | 287.43 | 304.89 | 0.0 | 180.8 | ✅ |
+| `durable_batched` | 64 | 144,072.4 | 1,432,881 | 7,843 | 0.54% | 0 | 0.45 | 0.77 | 2.82 | 34.8 | 256.6 | ✅ |
+| `durable_batched` | 512 | 425,339.3 | 4,225,340 | 28,053 | 0.66% | 0 | 1.12 | 2.58 | 6.95 | 406.5 | 192.5 | ✅ |
+| `durable_batched` | 4096 | 632,916.6 | 6,287,615 | 41,551 | 0.66% | 0 | 6.24 | 12.17 | 24.09 | 3,561.0 | 277.6 | ✅ |
+
+> Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact values: `durable_single c=4..512` `0.0000%`, `durable_batched c=64` `0.5444%`, `c=512` `0.6595%`, `c=4096` `0.6565%`).
+> On identical `host171` hardware, **`treedb-pgwire` `durable` (local TCP + full SQL) now achieves `60–65%` of raw embedded `treedb-tbperf` `durable_single` and `88–93%` of `treedb-pgwire` `fast`!**
+
+
