@@ -21,7 +21,7 @@ It exists so that `tb-perf` keeps **apples-to-apples** comparisons strictly sepa
 
 ## Modes
 
-`pgwire-pipeline-bench` is a zero-dependency Go PG-wire v3 client supporting three modes via `-mode`:
+`pgwire-pipeline-bench` is a zero-dependency Go PG-wire v3 client supporting four modes via `-mode`:
 
 ### 1. `multi-row` (default)
 - Uses the PG-wire v3 simple query (`Q`) protocol.
@@ -53,13 +53,31 @@ It exists so that `tb-perf` keeps **apples-to-apples** comparisons strictly sepa
     1. `BEGIN; UPDATE accounts SET balance = balance + v.delta FROM (VALUES (id1,d1),(id2,d2),...) AS v(id, delta) WHERE accounts.id = v.id; INSERT INTO transfers (source_id, dest_id, amount) VALUES (...),(...); COMMIT`
     (Pure delta-batched throughput testing against TigerBeetle RPC batching without a read-modify-write pre-check.)
 
+### 4. `batcher` (concurrent client-side micro-batcher)
+- Models `c = 1..4096` concurrent caller goroutines (`-concurrency`) coalesced onto `-pool-conns` (default `4`, `>= 1`) persistent backend PG-wire connections executing the exact same engine-neutral `values` SQL (`BEGIN; ...; UPDATE accounts ... FROM (VALUES ...); INSERT INTO transfers ... VALUES ...; COMMIT`) against both `treedb-pgwire` and `postgres:16`.
+- Existing `-mode values`, `-mode pipeline`, and `-mode multi-row` remain completely unchanged so pure server-side `c > 1` conflict resolution can be measured separately from client-side micro-batching.
+- **Flags:**
+  - `-concurrency`: number of independent caller goroutines (each samples 1 transfer per op, reuses a pre-allocated request/completion struct with zero channel-per-op allocations, and blocks until its containing batch commits).
+  - `-pool-conns`: number of persistent backend SQL connection flushers draining the batcher queue (default `4`, validated `>= 1`).
+  - `-batch-size`: maximum caller requests coalesced into one `values` transaction (default `64`, e.g. `256` / `1024` / `4096`, validated `>= 1`).
+  - `-batch-linger`: maximum linger wait for a **partial** batch (default `100us`, validated `>= 0`).
+    - **Work-conserving immediate flush:** full batches (`len(batch) == batch_size`) flush immediately with zero timer sleep. When `-batch-linger=0`, partial batches also flush immediately.
+    - A single collector lock ensures arriving requests coalesce into one partial batch rather than fragmenting across `-pool-conns`.
+- **Timing boundary & per-caller attribution:**
+  - Caller latency (`latency_per_transfer`, `latency_committed`, `latency_rejected`, `latency_failed`) measures true end-to-end duration from `t0` **before enqueue** into the micro-batcher until `tDone` **after durable batch `COMMIT` ACK** (never dividing batch time away and never including post-failure `ROLLBACK`/reconnect).
+  - `latency_per_batch` records backend transaction execution time per flushed batch.
+  - With `-check-balances=true` (**TigerBeetle overdraft parity**), `planBatch` records a per-item `acceptedMask` so mixed `completed` and `rejected` transfers within the same committed batch attribute accurately to each caller and match `rejected_pct` / `rejected_pct_exact`.
+  - With `-check-balances=false` (**unchecked ledger upper bound**), the `SELECT ... FOR UPDATE` pre-check is skipped; JSON explicitly reports `"check_balances":false` alongside `pool_conns` and `batch_linger_us` (`omitempty`).
+  - On batch failure, the flusher fans out the error and classification (`conflict_40001`, `backpressure_errors`, `other_errors`, `ambiguous_commits`) to all callers in the batch and then runs `ROLLBACK`/reconnect.
+- **Shutdown hygiene:** Once `stop` is set, callers stop submitting and the queue closes so flushers drain already-enqueued requests (or cancel them cleanly if the backend socket broke during shutdown) before `SELECT SUM(balance) FROM accounts` verifies conservation.
+
 ---
 
 ## Output Metrics & Verification
 
 Every run prints a single summary line to stdout and optionally writes structured JSON via `-output <path>`:
 
-- **Throughput & batching:** `tps`, `batch_size`, `effective_batch_size` (`(completed + rejected) / batches_completed`), `batches_completed`, `batches_failed`.
+- **Throughput & batching:** `tps`, `batch_size`, `effective_batch_size` (`(completed + rejected) / batches_completed`), `pool_conns` (batcher mode, `omitempty`), `batch_linger_us` (batcher mode, `omitempty`), `batches_completed`, `batches_failed`.
 - **Outcome accounting:**
   - `completed` (accepted transfers committed)
   - `rejected` (transfers rejected for insufficient funds)
@@ -148,6 +166,40 @@ go build -o pgwire-pipeline-bench .
   -test-secs 15 \
   -reset \
   -output results/treedb_values_unchecked_b256_c64.json
+
+# Pooled client-side micro-batcher with balance checks (TigerBeetle overdraft parity)
+./pgwire-pipeline-bench \
+  -addr 127.0.0.1:15432 \
+  -label treedb_pgwire_durable_batcher_checked_p4_b1024 \
+  -mode batcher \
+  -check-balances=true \
+  -pool-conns 4 \
+  -batch-linger 100us \
+  -batch-size 1024 \
+  -concurrency 512 \
+  -num-accounts 100000 \
+  -zipf 1.0 \
+  -warmup-secs 5 \
+  -test-secs 15 \
+  -reset \
+  -output results/treedb_batcher_checked_p4_b1024_c512.json
+
+# Pooled client-side micro-batcher without balance checks (unchecked ledger upper bound)
+./pgwire-pipeline-bench \
+  -addr 127.0.0.1:15432 \
+  -label treedb_pgwire_durable_batcher_unchecked_p4_b1024 \
+  -mode batcher \
+  -check-balances=false \
+  -pool-conns 4 \
+  -batch-linger 100us \
+  -batch-size 1024 \
+  -concurrency 512 \
+  -num-accounts 100000 \
+  -zipf 1.0 \
+  -warmup-secs 5 \
+  -test-secs 15 \
+  -reset \
+  -output results/treedb_batcher_unchecked_p4_b1024_c512.json
 ```
 
 ### Against `postgres:16` (`synchronous_commit=on`)
@@ -223,6 +275,7 @@ Sweep `-batch-size` across `16`, `64`, `256`, `1024` to characterize the sync-am
    - `multi-row` issues 3–4 simple-query round-trips per batch (3 when all transfers are rejected: `BEGIN`, `SELECT ... IN (...) ORDER BY id FOR UPDATE`, `COMMIT`; 4 when writes exist: adds the coalesced `UPDATE`s + multi-row `INSERT`).
    - `pipeline` issues 2 `Sync` round-trips per batch (after one-time `Parse` setup per connection).
    - `values` issues 3–4 simple-query round-trips with `-check-balances=true` (3 DML statements total: 1 `SELECT ... FOR UPDATE`, 1 `UPDATE ... FROM (VALUES ...)`, 1 multi-row `INSERT`), or **1 round-trip** with `-check-balances=false` (`BEGIN; UPDATE ... FROM (VALUES ...); INSERT ...; COMMIT`).
+   - `batcher` issues the exact same `values` SQL and round-trips per flushed batch over `-pool-conns` persistent connections, while timing each caller from enqueue through durable `COMMIT` ACK.
    - TigerBeetle issues 1 RPC per batch (up to 8,190 transfers).
 3. **Coalesced balance updates:** Both modes coalesce net account deltas within a batch (emitting at most one `UPDATE` per touched account per batch) while still inserting **one row per accepted transfer** into `transfers`. This mirrors `treedb-tbperf`'s write coalescing, whereas `tb-perf`'s PL/pgSQL `batch_transfers` executes two `UPDATE`s plus one `INSERT` per transfer inside a subtransaction.
 4. **Durability guarantees:** Benchmarks in this class assume durable WAL/commit on both servers (`treedb-pgwire -durability durable`, `postgres:16` with `synchronous_commit=on`). Single-node local durability is not equivalent to TigerBeetle's multi-replica Viewstamped Replication (VSR) consensus when comparing across engines.

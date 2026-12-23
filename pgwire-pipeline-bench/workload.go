@@ -145,6 +145,7 @@ func sortedUniqueAccounts(batch []transfer) []uint64 {
 
 type planBatchResult struct {
 	accepted       []transfer
+	acceptedMask   []bool
 	rejected       uint64
 	deltas         map[uint64]int64
 	sortedDeltaIDs []uint64
@@ -155,14 +156,15 @@ type planBatchResult struct {
 // net balance deltas per touched account (skipping zero-delta accounts).
 func planBatch(batch []transfer, balances map[uint64]int64) (planBatchResult, error) {
 	res := planBatchResult{
-		accepted: make([]transfer, 0, len(batch)),
-		deltas:   make(map[uint64]int64, len(batch)),
+		accepted:     make([]transfer, 0, len(batch)),
+		acceptedMask: make([]bool, len(batch)),
+		deltas:       make(map[uint64]int64, len(batch)),
 	}
 	working := make(map[uint64]int64, len(balances))
 	for id, bal := range balances {
 		working[id] = bal
 	}
-	for _, t := range batch {
+	for i, t := range batch {
 		srcBal, ok := working[t.src]
 		if !ok {
 			return planBatchResult{}, fmt.Errorf("missing locked balance for source account %d", t.src)
@@ -180,6 +182,7 @@ func planBatch(batch []transfer, balances map[uint64]int64) (planBatchResult, er
 		res.deltas[t.src] -= t.amt
 		res.deltas[t.dst] += t.amt
 		res.accepted = append(res.accepted, t)
+		res.acceptedMask[i] = true
 	}
 	for id, d := range res.deltas {
 		if d != 0 {
