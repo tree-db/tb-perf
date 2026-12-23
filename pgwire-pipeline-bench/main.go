@@ -24,6 +24,9 @@ func preparePipelineStmts(c *pgConn) error {
 	if c.prepared {
 		return nil
 	}
+	// Set deadline before buffering extended-query messages so bufio flushes cannot block indefinitely.
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
 	if err := c.writeParse("tx_begin", "BEGIN"); err != nil {
 		return err
 	}
@@ -87,24 +90,31 @@ func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 	ids := sortedUniqueAccounts(batch)
 
 	// Round 1: BEGIN + pipelined SELECT ... FOR UPDATE for all unique sorted accounts.
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err = c.writeBind("", "tx_begin", nil); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
 		return 0, 0, false, err
 	}
 	if err = c.writeExecute("", 0); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
 		return 0, 0, false, err
 	}
 	for _, id := range ids {
 		if err = c.writeBind("", "sel_bal", []string{strconv.FormatUint(id, 10)}); err != nil {
+			_ = c.conn.SetDeadline(time.Time{})
 			return 0, 0, false, err
 		}
 		if err = c.writeExecute("", 0); err != nil {
+			_ = c.conn.SetDeadline(time.Time{})
 			return 0, 0, false, err
 		}
 	}
 	if err = c.writeSync(); err != nil {
+		_ = c.conn.SetDeadline(time.Time{})
 		return 0, 0, false, err
 	}
 	res1, err := c.flushSync()
+	_ = c.conn.SetDeadline(time.Time{})
 	if err != nil {
 		return 0, 0, false, err
 	}
@@ -130,6 +140,8 @@ func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 	}
 
 	// Round 2: pipelined coalesced UPDATEs + INSERT transfers + COMMIT (1 Sync / 1 fsync epoch).
+	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
+	defer c.conn.SetDeadline(time.Time{})
 	for _, id := range plan.sortedDeltaIDs {
 		d := plan.deltas[id]
 		stmt := "upd_bal_add"
@@ -344,6 +356,12 @@ func main() {
 			localComp := make([]uint64, 0, 8192)
 			localRej := make([]uint64, 0, 1024)
 			localFail := make([]uint64, 0, 1024)
+			defer func() {
+				latBatchPerWorker[workerID] = localBatch
+				latCompPerWorker[workerID] = localComp
+				latRejPerWorker[workerID] = localRej
+				latFailPerWorker[workerID] = localFail
+			}()
 
 			rollbackOrReconnect := func() {
 				if c == nil || c.broken {
@@ -414,8 +432,8 @@ func main() {
 				comp, rej, ambig, berr := runBatch(c, batch)
 				latUS := uint64(time.Since(t0).Microseconds())
 				if berr != nil {
-					rollbackOrReconnect()
 					recordFailure(berr, uint64(*batchSize), ambig, latUS)
+					rollbackOrReconnect()
 					continue
 				}
 				if measure.Load() {
@@ -431,10 +449,6 @@ func main() {
 					}
 				}
 			}
-			latBatchPerWorker[workerID] = localBatch
-			latCompPerWorker[workerID] = localComp
-			latRejPerWorker[workerID] = localRej
-			latFailPerWorker[workerID] = localFail
 		}(w)
 	}
 

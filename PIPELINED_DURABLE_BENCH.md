@@ -27,7 +27,7 @@ It exists so that `tb-perf` keeps **apples-to-apples** comparisons strictly sepa
 - Uses the PG-wire v3 simple query (`Q`) protocol.
 - Executes each batch of `B = -batch-size` transfers inside a single `BEGIN; ...; COMMIT;` transaction:
   1. `BEGIN`
-  2. `SELECT id, balance FROM accounts WHERE id IN (<sorted unique IDs>) FOR UPDATE`
+  2. `SELECT id, balance FROM accounts WHERE id IN (<sorted unique IDs>) ORDER BY id FOR UPDATE`
   3. Evaluates transfers sequentially in memory against locked balances: rejects any transfer where `src_balance < amount`, and coalesces net balance deltas per touched account (omitting zero-delta accounts).
   4. Sends coalesced `UPDATE accounts SET balance = balance ± delta WHERE id = ...` statements plus a single multi-row `INSERT INTO transfers (source_id, dest_id, amount) VALUES (...),(...)` for all accepted transfers.
   5. `COMMIT` (one durable sync epoch for the entire batch).
@@ -145,7 +145,7 @@ Sweep `-batch-size` across `16`, `64`, `256`, `1024` to characterize the sync-am
 
 1. **Batch size & contention:** Larger batches amortize `fsync` and RTTs better, but hold `FOR UPDATE` row locks across more accounts simultaneously. Under heavy Zipfian skew (`zipf=1.0`), high `-batch-size` + high `-concurrency` increases `conflict_40001` aborts / lock wait time. Always report `effective_batch_size`, `failed`, `conflict_40001`, and `rejected_pct` alongside `tps`.
 2. **Wire round-trips:**
-   - `multi-row` issues 4–5 simple-query messages per batch (`BEGIN`, `SELECT ... IN (...) FOR UPDATE`, coalesced writes + multi-row `INSERT`, `COMMIT`).
+   - `multi-row` issues 3–4 simple-query round-trips per batch (3 when all transfers are rejected: `BEGIN`, `SELECT ... IN (...) ORDER BY id FOR UPDATE`, `COMMIT`; 4 when writes exist: adds the coalesced `UPDATE`s + multi-row `INSERT`).
    - `pipeline` issues 2 `Sync` round-trips per batch (after one-time `Parse` setup per connection).
    - TigerBeetle issues 1 RPC per batch (up to 8,190 transfers).
 3. **Coalesced balance updates:** Both modes coalesce net account deltas within a batch (emitting at most one `UPDATE` per touched account per batch) while still inserting **one row per accepted transfer** into `transfers`. This mirrors `treedb-tbperf`'s write coalescing, whereas `tb-perf`'s PL/pgSQL `batch_transfers` executes two `UPDATE`s plus one `INSERT` per transfer inside a subtransaction.

@@ -168,7 +168,7 @@ func TestPlanBatchConservationAndCoalescing(t *testing.T) {
 
 func TestSQLBuilders(t *testing.T) {
 	sel := buildSelectInSQL([]uint64{1, 5, 9})
-	if sel != "SELECT id, balance FROM accounts WHERE id IN (1,5,9) FOR UPDATE" {
+	if sel != "SELECT id, balance FROM accounts WHERE id IN (1,5,9) ORDER BY id FOR UPDATE" {
 		t.Fatalf("unexpected SELECT SQL: %s", sel)
 	}
 	if got := buildUpdateSQL(2, -40); got != "UPDATE accounts SET balance = balance - 40 WHERE id = 2" {

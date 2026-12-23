@@ -201,7 +201,7 @@ func buildSelectInSQL(ids []uint64) string {
 		}
 		sb.WriteString(strconv.FormatUint(id, 10))
 	}
-	sb.WriteString(") FOR UPDATE")
+	sb.WriteString(") ORDER BY id FOR UPDATE")
 	return sb.String()
 }
 
