@@ -19,12 +19,14 @@ Round-1 (`tree-db/treedb#970`) fixed three verified bottlenecks:
 
 | Metric | Baseline (`21869ef`) | Post-Round-1 (`5f761ad9`) | Improvement |
 |---|---:|---:|---:|
-| `treedb-pgwire` `durable` `c=4` TPS | 209.4 (371 `40001`) | **1,981.9 / 1,967.7 / 653.8** (mean `1,534.5`) | **~9.5× peak / 7.3× mean** |
-| `treedb-pgwire` `durable` `c=64` TPS | 245.5 (2,197 `40001`) | **2,429.8 / 2,162.9 / 1,115.1** (mean `1,902.6`) | **~9.9× peak / 7.7× mean** |
+| `treedb-pgwire` `durable` `c=4` TPS | 209.4 (371 failed, all errors)* | **1,981.9 / 1,967.7 / 653.8** (mean `1,534.5`) | **~9.5× peak / 7.3× mean** (not like-for-like*) |
+| `treedb-pgwire` `durable` `c=64` TPS | 245.5 (2,197 failed, all errors)* | **2,429.8 / 2,162.9 / 1,115.1** (mean `1,902.6`) | **~9.9× peak / 7.7× mean** |
 | `fdatasync` calls / committed `BIGSERIAL` tx (`strace`, `c=64`) | `2.10×` | **`0.32–0.39×`** (`9,280` calls for `24,042` measured tx + 2s warmup) | **~5.4–6.5× fewer fsyncs** |
-| `40001` conflicts (`durable`, all 13 runs) | 15%–37% | **`0` (0.0000%)** | **Eliminated** |
+| `failed` (baseline, unsegmented) → `conflict_40001` (`durable`, all 13 R1 runs) | 15%–37% failed (all errors, unsegmented)* | **`0` `conflict_40001` (0.0000%)** | **0 SQLSTATE `40001` observed** |
 | Embedded `durable_batched` `c=4096` TPS | 646,089.5 | **805,676.0** | **+24.7%** |
 | Embedded `relaxed_batched` `c=4096` TPS | 938,710.3 | **1,045,639.2** | **+11.4% (>1M TPS)** |
+
+> *Baseline caveat: the pre-PR `pgwire-bench` harness did not segment `conflict_40001` from other errors (only aggregate `failed` and `first_error` were recorded), so baseline failure counts (`371`, `2,197`, `15%–37%`) represent **all errors**, not verified SQLSTATE `40001` counts. In addition, the baseline `21869ef` `c=4` run (`209.4` TPS) used **1,000 accounts**, whereas post-Round-1 sweeps used **100,000 accounts**, so the `c=4` ratio changes both revision and contention workload.*
 
 ---
 
@@ -134,9 +136,9 @@ Every round below ran cleanly on exclusive `host111`, guided by live CPU/mutex `
 | Tier | `c` | Baseline `21869ef` | R1 `5f761ad9` | R2 `3ce7dcbc` | R3 `509155d6` | R4 `8892a6fd` | Total Gain | vs `postgres:16` |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
 | `durable` | 1 | — | 951.4 | 949.9 | 954.4 | **956.0** | — | **78%** of PG (`1,231.1`), **6.2×** TB |
-| `durable` | 4 | 209.4 (371 `40001`) | 1,534.5 mean (1,981.9 peak) | 1,301.5 mean | 1,986.4 | **1,995.8** | **9.5×** | **79%** of PG (`2,539.5`), **5.9×** TB |
+| `durable` | 4 | 209.4 (371 failed, 1k accts)* | 1,534.5 mean (1,981.9 peak) | 1,301.5 mean | 1,986.4 | **1,995.8** | **9.5×*** (1k→100k accts) | **79%** of PG (`2,539.5`), **5.9×** TB |
 | `durable` | 16 | — | 3,399.6 | 3,184.4 | 3,165.2 | **3,178.8** | — | **76%** of PG (`4,179.1`), **3.1×** TB |
-| `durable` | 64 | 245.5 (2,197 `40001`) | 1,902.6 mean (2,429.8 peak) | 924.8 mean | 3,143.2 | **3,219.5** | **13.1×** | **79%** of PG (`4,052.6`), 71% TB |
+| `durable` | 64 | 245.5 (2,197 failed)* | 1,902.6 mean (2,429.8 peak) | 924.8 mean | 3,143.2 | **3,219.5** | **13.1×** | **79%** of PG (`4,052.6`), 71% TB |
 | `durable` | 256 | — | 3,103.1 | 3,018.1 | 3,163.5 | **3,200.8** | — | **81%** of PG (`3,965.0`) |
 | `durable` | 512 | — | 1,166.6 mean | 867.5 mean | 1,886.2 | 1,081.2 | bimodal | PG `3,773.4` (NVMe tail / checkpoint variance) |
 | `relaxed` | 1 | — | 4,111.0 | 4,036.8 | 4,210.0 | **4,317.5** (`220 µs`) | +5.0% | PG `11,944.5` (`82 µs`) |
@@ -153,10 +155,10 @@ Every round below ran cleanly on exclusive `host111`, guided by live CPU/mutex `
 | `fast` | 512 | — | 6,226.8 | 6,084.2 | 11,422.4 | **11,853.6** (`551 µs`) | **1.90×** | **BEATS PG (`10,660.4`, +11.2%)!** |
 
 - **Correctness across all 4 rounds:** **`conflict_40001 = 0`**, **`rejected = 0 (0.0000%)`**, and **`balance_ok = true`** across all 18 Round-4 measurement windows.
-- **Note on `Rejected %`:** On high-TPS runs (embedded TreeDB `0.23%–0.72%`, TigerBeetle `c=4096` `0.49%`, Postgres `relaxed`/`fast` `0.22%–0.36%`), rejections are strictly the symmetric `Zipf(1.0)` random walk hitting `balance < amount` on account `#1` (`~16%` of transfers, `σ ≈ √(0.16 × N) × 577`). `treedb-tbperf` `samplePair` is completely symmetric (zero bias/bug).
+- **Note on `Rejected %`:** On high-TPS runs (embedded TreeDB `0.23%–0.72%`, TigerBeetle `c=4096` `0.49%`, Postgres `relaxed`/`fast` `0.22%–0.36%`), rejections occur when hot account `#1` hits `balance < amount`. Note that `treedb-tbperf`'s `samplePair` samples `src` once and resamples only `dst` when `dst == src`, so under unequal Zipf weights `P(i→j) = pᵢpⱼ/(1−pᵢ) ≠ P(j→i)`: for `100,000` accounts with `Zipf(1.0)`, account `#1` is drawn as source slightly more often than destination (~`8.27%` vs ~`7.62%`), creating a mild debit bias in addition to random-walk variance.
 - **Remaining gap diagnosis:**
   - On **`durable`**, `treedb-pgwire` is now at **`76–81%` of `postgres:16`** across `c=1..256` (and **`3.1–6.2×` faster than TigerBeetle** at `c=1..16`), with only `c=512` showing bimodal NVMe/checkpoint stalls.
-  - On **`relaxed`/`fast`**, `treedb-pgwire` **beats `postgres:16` at `c=512`**, and the remaining `c=1..64` gap (`215 µs` vs `82 µs` per 7-statement tx) is **per-statement Go/driver/MVCC execution overhead (`~31 µs/stmt` vs PG's `~12 µs/stmt` in C)** plus Go GC scanning (`~25%` CPU).
+  - On **`relaxed`/`fast`**, `treedb-pgwire` **beats `postgres:16` at `c=512`**, while at `c=1` end-to-end 7-statement transaction latency is **`215 µs` vs `87 µs` (`fast`)** and **`220 µs` vs `82 µs` (`relaxed`)**. Because `pgwire-bench` times the full transaction including client and local TCP round trips (not individual server statements), this gap reflects combined Go/driver/MVCC execution, wire-protocol round-trip, and Go GC scanning (`~25%` CPU) costs rather than a direct per-statement server execution rate.
 
 ---
 
@@ -187,7 +189,7 @@ Every single run (26/26): **`balance_ok = true`**, **`conflict_40001 = 0`**, **`
 | **`c=256`** | **`7,406.8`** (`n=1`) | `2.00 / 618.92 / 1,168.84` | `8,678.2` (`0.76 ms`) | `8,779.3` (`0.74 ms`) | **84.4%** |
 | **`c=512`** | **`6,999.3 ± 219.8 (3.1%)`** (`[7226.2, 6984.4, 6787.4]`) | `1.87 / 1,317.46 / 2,419.85` | `7,770.2` (`0.85 ms`) | `7,862.5` (`0.84 ms`) | **89.0%** (peak **`7,304.1` = `92.9%`**) |
 
-- **vs Baseline (`21869ef`):** `c=4` **`22.5×`**, `c=64` **`32.7×`**.
+- **vs Baseline (`21869ef`):** `c=4` **`22.5×`** (note: baseline `c=4` used 1,000 accounts vs 100,000 here), `c=64` **`32.7×`**.
 - **vs Round 4 (`8892a6fd`):** `c=4` **`2.37×`**, `c=64` **`2.49×`**, `c=256` **`2.31×`**, `c=512` **`3.7–6.7×`** (bimodal drops eliminated: `CV = 3.1%`!).
 - **vs `postgres:16` `durable` (R4 `host111`):** **`1.86–1.98×` faster** across `c=4..512`, shattering Postgres's `4,205 TPS` Amdahl wall!
 - **vs `tigerbeetle:0.16.78` (R1 `host111`):** **`13.0×`** at `c=1`, **`14.0×`** at `c=4`, **`7.8×`** at `c=16`, **`1.78×`** at `c=64` (single-tx SQL vs 8,190-transfer batch RPC).

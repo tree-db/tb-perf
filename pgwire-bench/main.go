@@ -111,7 +111,7 @@ func (c *pgConn) startup(user, db string) error {
 		case 'Z':
 			return nil
 		case 'E':
-			return fmt.Errorf("startup error: %s", parsePGError(body))
+			return fmt.Errorf("startup error: %w", parsePGError(body))
 		default:
 			// Ignore S, K, N, etc.
 		}
@@ -135,16 +135,17 @@ func isConflict40001(err error) bool {
 		return false
 	}
 	var pe *pgError
-	if errors.As(err, &pe) {
-		if pe.Code == "40001" {
-			return true
-		}
-		if pe.Code != "" {
-			return false
-		}
+	if !errors.As(err, &pe) {
+		return false
 	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "40001") || strings.Contains(msg, "serialization failure") || strings.Contains(msg, "could not serialize")
+	if pe.Code == "40001" {
+		return true
+	}
+	if pe.Code != "" {
+		return false
+	}
+	msg := strings.ToLower(pe.Message)
+	return strings.Contains(msg, "serialization failure") || strings.Contains(msg, "could not serialize")
 }
 
 func parsePGError(body []byte) *pgError {

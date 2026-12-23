@@ -25,9 +25,29 @@ func TestParsePGErrorAndIsConflict40001(t *testing.T) {
 		t.Fatalf("expected isConflict40001=false when SQLSTATE is %q", other.Code)
 	}
 
-	fallback := fmt.Errorf("pg error: serialization failure in commit")
+	fallback := &pgError{Message: "serialization failure in commit"}
 	if !isConflict40001(fallback) {
-		t.Fatalf("expected fallback text match for %v", fallback)
+		t.Fatalf("expected fallback text match for codeless pgError %v", fallback)
+	}
+
+	codelessBareNum := &pgError{Message: "error on port 40001"}
+	if isConflict40001(codelessBareNum) {
+		t.Fatalf("expected isConflict40001=false for codeless pgError with bare 40001: %v", codelessBareNum)
+	}
+
+	dialErr := fmt.Errorf("dial tcp 127.0.0.1:40001: connect: connection refused")
+	if isConflict40001(dialErr) {
+		t.Fatalf("expected isConflict40001=false for transport error %v", dialErr)
+	}
+
+	untypedMsg := fmt.Errorf("serialization failure")
+	if isConflict40001(untypedMsg) {
+		t.Fatalf("expected isConflict40001=false for untyped error %v", untypedMsg)
+	}
+
+	startupWrapped := fmt.Errorf("startup error: %w", pe)
+	if !isConflict40001(startupWrapped) {
+		t.Fatalf("expected isConflict40001=true for wrapped startup pgError %v", startupWrapped)
 	}
 }
 
