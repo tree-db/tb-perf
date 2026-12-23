@@ -1,0 +1,360 @@
+package main
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"math/rand/v2"
+	"net"
+	"strings"
+	"testing"
+)
+
+func TestComputeRejectedPct(t *testing.T) {
+	tests := []struct {
+		name      string
+		completed uint64
+		rejected  uint64
+		want2     float64
+		want4     float64
+	}{
+		{"zero both", 0, 0, 0, 0},
+		{"no rejections", 1000, 0, 0, 0},
+		{"all rejected", 0, 50, 100, 100},
+		{"one third", 2, 1, 33.33, 33.3333},
+		{"small pct", 9620040, 71302, 0.74, 0.7357},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got2, got4 := computeRejectedPct(tc.completed, tc.rejected)
+			if got2 != tc.want2 || got4 != tc.want4 {
+				t.Fatalf("computeRejectedPct(%d, %d) = (%.2f, %.4f), want (%.2f, %.4f)",
+					tc.completed, tc.rejected, got2, got4, tc.want2, tc.want4)
+			}
+		})
+	}
+}
+
+func TestEffectiveBatchSize(t *testing.T) {
+	if got := effectiveBatchSize(100, 0); got != 0 {
+		t.Fatalf("expected 0 when batches=0, got %v", got)
+	}
+	if got := effectiveBatchSize(256, 4); got != 64 {
+		t.Fatalf("expected 64, got %v", got)
+	}
+	if got := effectiveBatchSize(100, 3); got != 33.33 {
+		t.Fatalf("expected 33.33, got %v", got)
+	}
+}
+
+func TestParsePGErrorAndConflict40001(t *testing.T) {
+	body := []byte("SERROR\x00C40001\x00Mcould not serialize access\x00\x00")
+	pe := parsePGError(body)
+	if pe.Code != "40001" {
+		t.Fatalf("expected code 40001, got %q", pe.Code)
+	}
+	if pe.Message != "could not serialize access" {
+		t.Fatalf("unexpected message %q", pe.Message)
+	}
+	if !isConflict40001(pe) {
+		t.Fatalf("expected 40001 error to be classified as conflict")
+	}
+
+	nonConflict := parsePGError([]byte("SERROR\x00C23505\x00Mduplicate key 40001\x00\x00"))
+	if isConflict40001(nonConflict) {
+		t.Fatalf("structured non-40001 SQLSTATE must not match conflict_40001")
+	}
+
+	if !isConflict40001(errors.New("pg error: serialization failure during commit")) {
+		t.Fatalf("expected unstructured serialization failure message to match")
+	}
+	if isConflict40001(nil) {
+		t.Fatalf("nil error must not match conflict_40001")
+	}
+}
+
+func TestZipfSamplerAndGenerateBatch(t *testing.T) {
+	if _, err := newZipfSampler(1, 1.0); err == nil {
+		t.Fatalf("expected error for num_accounts < 2")
+	}
+	if _, err := newZipfSampler(10, -0.5); err == nil {
+		t.Fatalf("expected error for negative zipf")
+	}
+	if _, err := newZipfSampler(10, math.NaN()); err == nil {
+		t.Fatalf("expected error for NaN zipf")
+	}
+
+	for _, s := range []float64{0, 1.0, 1.5} {
+		z, err := newZipfSampler(100, s)
+		if err != nil {
+			t.Fatalf("newZipfSampler(100, %v): %v", s, err)
+		}
+		r := rand.New(rand.NewPCG(42, 7))
+		batch := generateBatch(z, r, 64, 1, 1000)
+		if len(batch) != 64 {
+			t.Fatalf("expected 64 transfers, got %d", len(batch))
+		}
+		for i, tx := range batch {
+			if tx.src == tx.dst {
+				t.Fatalf("transfer %d had src == dst (%d)", i, tx.src)
+			}
+			if tx.src < 1 || tx.src > 100 || tx.dst < 1 || tx.dst > 100 {
+				t.Fatalf("transfer %d out of range: %+v", i, tx)
+			}
+			if tx.amt < 1 || tx.amt > 1000 {
+				t.Fatalf("transfer %d amt out of range: %d", i, tx.amt)
+			}
+		}
+	}
+}
+
+func TestSortedUniqueAccounts(t *testing.T) {
+	batch := []transfer{
+		{src: 5, dst: 2, amt: 10},
+		{src: 2, dst: 9, amt: 5},
+		{src: 5, dst: 1, amt: 3},
+	}
+	ids := sortedUniqueAccounts(batch)
+	want := []uint64{1, 2, 5, 9}
+	if len(ids) != len(want) {
+		t.Fatalf("got %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("got %v, want %v", ids, want)
+		}
+	}
+}
+
+func TestPlanBatchConservationAndCoalescing(t *testing.T) {
+	balances := map[uint64]int64{
+		1: 100,
+		2: 50,
+		3: 0,
+	}
+	batch := []transfer{
+		{src: 3, dst: 1, amt: 10}, // rejected: acct 3 has 0
+		{src: 1, dst: 3, amt: 40}, // accepted: acct 1=60, acct 3=40
+		{src: 3, dst: 2, amt: 40}, // accepted: acct 3=0 (net delta 0!), acct 2=90
+		{src: 2, dst: 1, amt: 95}, // rejected: acct 2 has 90 < 95
+	}
+	plan, err := planBatch(batch, balances)
+	if err != nil {
+		t.Fatalf("planBatch: %v", err)
+	}
+	if len(plan.accepted) != 2 || plan.rejected != 2 {
+		t.Fatalf("accepted=%d rejected=%d, want 2/2", len(plan.accepted), plan.rejected)
+	}
+	// Net delta for account 3 is 0 so it should be omitted from deltas & sortedDeltaIDs.
+	if _, exists := plan.deltas[3]; exists {
+		t.Fatalf("expected zero-delta account 3 to be omitted, got %v", plan.deltas)
+	}
+	if plan.deltas[1] != -40 || plan.deltas[2] != 40 {
+		t.Fatalf("unexpected deltas: %v", plan.deltas)
+	}
+	var sumDelta int64
+	for _, d := range plan.deltas {
+		sumDelta += d
+	}
+	if sumDelta != 0 {
+		t.Fatalf("net delta must conserve balance (0), got %d", sumDelta)
+	}
+	if len(plan.sortedDeltaIDs) != 2 || plan.sortedDeltaIDs[0] != 1 || plan.sortedDeltaIDs[1] != 2 {
+		t.Fatalf("unexpected sortedDeltaIDs: %v", plan.sortedDeltaIDs)
+	}
+}
+
+func TestSQLBuilders(t *testing.T) {
+	sel := buildSelectInSQL([]uint64{1, 5, 9})
+	if sel != "SELECT id, balance FROM accounts WHERE id IN (1,5,9) FOR UPDATE" {
+		t.Fatalf("unexpected SELECT SQL: %s", sel)
+	}
+	if got := buildUpdateSQL(2, -40); got != "UPDATE accounts SET balance = balance - 40 WHERE id = 2" {
+		t.Fatalf("unexpected debit UPDATE SQL: %s", got)
+	}
+	if got := buildUpdateSQL(3, 40); got != "UPDATE accounts SET balance = balance + 40 WHERE id = 3" {
+		t.Fatalf("unexpected credit UPDATE SQL: %s", got)
+	}
+	ins := buildMultiRowInsertSQL([]transfer{{src: 1, dst: 2, amt: 10}, {src: 3, dst: 4, amt: 20}})
+	if ins != "INSERT INTO transfers (source_id, dest_id, amount) VALUES (1,2,10),(3,4,20)" {
+		t.Fatalf("unexpected multi-row INSERT SQL: %s", ins)
+	}
+}
+
+func TestVerifyBalanceValue(t *testing.T) {
+	obs, ok, err := verifyBalanceValue([][]string{{"1000000"}}, 1000000)
+	if err != nil || !ok || obs != 1000000 {
+		t.Fatalf("expected match, got obs=%d ok=%v err=%v", obs, ok, err)
+	}
+	obs, ok, err = verifyBalanceValue([][]string{{"999"}}, 1000)
+	if err != nil || ok || obs != 999 {
+		t.Fatalf("expected mismatch, got obs=%d ok=%v err=%v", obs, ok, err)
+	}
+	if _, ok, err := verifyBalanceValue([][]string{{"NULL"}}, 1000); err == nil || ok {
+		t.Fatalf("expected error for NULL balance")
+	}
+	if _, ok, err := verifyBalanceValue(nil, 1000); err == nil || ok {
+		t.Fatalf("expected error for empty rows")
+	}
+	if _, ok, err := verifyBalanceValue([][]string{{"abc"}}, 1000); err == nil || ok {
+		t.Fatalf("expected error for non-integer balance")
+	}
+}
+
+func TestComputeLatencyStats(t *testing.T) {
+	empty := computeLatencyStats(nil)
+	if empty.Count != 0 || empty.P50US != 0 {
+		t.Fatalf("expected zero stats for empty slice, got %+v", empty)
+	}
+	in := []uint64{50, 10, 40, 20, 30}
+	st := computeLatencyStats(in)
+	if st.Count != 5 || st.P50US != 30 || st.P99US != 50 {
+		t.Fatalf("unexpected stats: %+v", st)
+	}
+	// Ensure caller slice was not mutated.
+	if in[0] != 50 {
+		t.Fatalf("computeLatencyStats mutated input slice: %v", in)
+	}
+}
+
+// --- Minimal mock PG-wire v3 server for testing multi-row and pipeline round-trips ---
+
+func writePGFrame(w io.Writer, msgType byte, payload []byte) {
+	var hdr [5]byte
+	hdr[0] = msgType
+	binary.BigEndian.PutUint32(hdr[1:5], uint32(4+len(payload)))
+	_, _ = w.Write(hdr[:])
+	if len(payload) > 0 {
+		_, _ = w.Write(payload)
+	}
+}
+
+func encodeDataRow(vals ...string) []byte {
+	var buf []byte
+	var n [2]byte
+	binary.BigEndian.PutUint16(n[:], uint16(len(vals)))
+	buf = append(buf, n[:]...)
+	var l [4]byte
+	for _, v := range vals {
+		binary.BigEndian.PutUint32(l[:], uint32(len(v)))
+		buf = append(buf, l[:]...)
+		buf = append(buf, v...)
+	}
+	return buf
+}
+
+func readClientStartup(r *bufio.Reader) error {
+	var lbuf [4]byte
+	if _, err := io.ReadFull(r, lbuf[:]); err != nil {
+		return err
+	}
+	length := int(binary.BigEndian.Uint32(lbuf[:]))
+	body := make([]byte, length-4)
+	_, err := io.ReadFull(r, body)
+	return err
+}
+
+func startMockPGServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				if err := readClientStartup(r); err != nil {
+					return
+				}
+				// AuthOk + ReadyForQuery('I')
+				writePGFrame(c, 'R', []byte{0, 0, 0, 0})
+				writePGFrame(c, 'Z', []byte{'I'})
+
+				for {
+					var hdr [5]byte
+					if _, err := io.ReadFull(r, hdr[:]); err != nil {
+						return
+					}
+					mt := hdr[0]
+					ln := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+					payload := make([]byte, ln)
+					if ln > 0 {
+						if _, err := io.ReadFull(r, payload); err != nil {
+							return
+						}
+					}
+					switch mt {
+					case 'X':
+						return
+					case 'Q':
+						q := strings.TrimSuffix(string(payload), "\x00")
+						if strings.HasPrefix(q, "SELECT id, balance") {
+							writePGFrame(c, 'D', encodeDataRow("1", "100"))
+							writePGFrame(c, 'D', encodeDataRow("2", "50"))
+							writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+						} else {
+							writePGFrame(c, 'C', []byte("OK\x00"))
+						}
+						writePGFrame(c, 'Z', []byte{'I'})
+					case 'P':
+						writePGFrame(c, '1', nil)
+					case 'B':
+						writePGFrame(c, '2', nil)
+					case 'E':
+						// Emit a balance row when sel_bal is executed (portal is unnamed, simple heuristic).
+						writePGFrame(c, 'D', encodeDataRow("100"))
+						writePGFrame(c, 'C', []byte("OK\x00"))
+					case 'S':
+						writePGFrame(c, 'Z', []byte{'I'})
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func TestRunMultiRowAndPipelineBatchesAgainstMock(t *testing.T) {
+	addr, stop := startMockPGServer(t)
+	defer stop()
+
+	batch := []transfer{
+		{src: 1, dst: 2, amt: 30},
+		{src: 2, dst: 1, amt: 200}, // rejected (acct 2 has 50+30=80 in multi-row, 100+30=130 in pipeline)
+	}
+
+	c1, err := dialPG(addr, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial multi-row: %v", err)
+	}
+	defer c1.close()
+	comp, rej, ambig, err := runMultiRowBatch(c1, batch)
+	if err != nil || ambig || comp != 1 || rej != 1 {
+		t.Fatalf("runMultiRowBatch = (comp=%d rej=%d ambig=%v err=%v), want (1, 1, false, nil)",
+			comp, rej, ambig, err)
+	}
+
+	c2, err := dialPG(addr, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial pipeline: %v", err)
+	}
+	defer c2.close()
+	comp, rej, ambig, err = runPipelineBatch(c2, batch)
+	if err != nil || ambig || comp != 1 || rej != 1 {
+		t.Fatalf("runPipelineBatch = (comp=%d rej=%d ambig=%v err=%v), want (1, 1, false, nil)",
+			comp, rej, ambig, err)
+	}
+}
