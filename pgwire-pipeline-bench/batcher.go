@@ -286,7 +286,14 @@ func (b *microBatcher) runFlusher(slot int, readyCh chan<- error, startCh <-chan
 		if berr != nil {
 			b.failBatch(batch, berr, ambig)
 			if b.dial != nil {
-				c = rollbackOrReconnect(c, slot, b.activeConns, &b.connsMu, b.metrics.stop, b.dial)
+				var derr error
+				c, derr = rollbackOrReconnect(c, slot, b.activeConns, &b.connsMu, b.metrics.stop, b.dial)
+				if derr != nil {
+					b.metrics.recordErr(derr)
+					if b.metrics.measure.Load() {
+						b.metrics.reconnectErrors.Add(1)
+					}
+				}
 			}
 			continue
 		}

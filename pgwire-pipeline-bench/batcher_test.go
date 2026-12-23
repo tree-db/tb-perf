@@ -586,6 +586,71 @@ func TestMicroBatcherReconnectOnBrokenConn(t *testing.T) {
 	}
 }
 
+func TestMicroBatcherReconnectErrorCountedInRollbackOrReconnect(t *testing.T) {
+	var dropFirst atomic.Bool
+	dropFirst.Store(true)
+	addr, stopServer := startMockPGServerCustomQuery(t, func(c net.Conn, _ string) {
+		if dropFirst.CompareAndSwap(true, false) {
+			_ = c.Close()
+			return
+		}
+		writePGFrame(c, 'C', []byte("BEGIN\x00"))
+		writePGFrame(c, 'C', []byte("UPDATE 2\x00"))
+		writePGFrame(c, 'C', []byte("INSERT 0 2\x00"))
+		writePGFrame(c, 'C', []byte("COMMIT\x00"))
+		writePGFrame(c, 'Z', []byte{'I'})
+	})
+	defer stopServer()
+
+	// Dial 1: initial connect (succeeds, then server drops socket on query 1).
+	// Dial 2: inside rollbackOrReconnect (fails).
+	// Dial 3: top of next flusher iteration (succeeds and commits).
+	var dials atomic.Int64
+	dial := func() (*pgConn, error) {
+		if dials.Add(1) == 2 {
+			return nil, errors.New("transient dial failure")
+		}
+		return dialPG(addr, "postgres", "postgres")
+	}
+
+	metrics, measure, _, _ := newTestBatcherState()
+	measure.Store(true)
+	b := newMicroBatcher(batcherConfig{
+		poolConns:     1,
+		batchSize:     1,
+		maxCallers:    1,
+		linger:        0,
+		checkBalances: false,
+		dial:          dial,
+		runBatch:      runValuesBatchWithMask,
+		metrics:       metrics,
+	})
+	stopFlushers := startBatcherFlushers(b)
+	defer stopFlushers()
+
+	req := &batchReq{tx: transfer{src: 1, dst: 2, amt: 10}, done: make(chan struct{}, 1)}
+	b.submit(req)
+	if req.outcome != outcomeFailed || !req.ambig {
+		t.Fatalf("first submit expected failed+ambig, got outcome=%d ambig=%v err=%v",
+			req.outcome, req.ambig, req.err)
+	}
+	b.submit(req)
+	if req.outcome != outcomeCompleted || req.ambig || req.err != nil {
+		t.Fatalf("second submit expected completed after dial 3, got outcome=%d ambig=%v err=%v",
+			req.outcome, req.ambig, req.err)
+	}
+	if dials.Load() != 3 {
+		t.Fatalf("dials=%d, want 3", dials.Load())
+	}
+	if got := metrics.reconnectErrors.Load(); got != 1 {
+		t.Fatalf("reconnectErrors=%d, want 1 (failed dial inside rollbackOrReconnect)", got)
+	}
+	if metrics.ambiguousCommits.Load() != 1 || metrics.batchesCompleted.Load() != 1 {
+		t.Fatalf("ambig=%d batchesCompleted=%d, want 1/1",
+			metrics.ambiguousCommits.Load(), metrics.batchesCompleted.Load())
+	}
+}
+
 func TestMicroBatcherRaceShutdownDrain(t *testing.T) {
 	const (
 		numCallers = 256

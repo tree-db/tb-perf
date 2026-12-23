@@ -37,33 +37,35 @@ func formatModeLabel(res Result) string {
 	}
 }
 
-func rollbackOrReconnect(c *pgConn, slot int, activeConns []*pgConn, connsMu *sync.Mutex, stop *atomic.Bool, dial func() (*pgConn, error)) *pgConn {
+func rollbackOrReconnect(c *pgConn, slot int, activeConns []*pgConn, connsMu *sync.Mutex, stop *atomic.Bool, dial func() (*pgConn, error)) (*pgConn, error) {
 	if c == nil || c.broken {
 		connsMu.Lock()
 		activeConns[slot] = nil
 		connsMu.Unlock()
 		if !stop.Load() {
-			if nc, derr := dial(); derr == nil {
-				connsMu.Lock()
-				if stop.Load() {
-					connsMu.Unlock()
-					nc.close()
-					return nil
-				}
-				activeConns[slot] = nc
-				connsMu.Unlock()
-				return nc
+			nc, derr := dial()
+			if derr != nil {
+				return nil, derr
 			}
+			connsMu.Lock()
+			if stop.Load() {
+				connsMu.Unlock()
+				nc.close()
+				return nil, nil
+			}
+			activeConns[slot] = nc
+			connsMu.Unlock()
+			return nc, nil
 		}
-		return nil
+		return nil, nil
 	}
 	if _, rerr := c.query("ROLLBACK"); rerr != nil && c.broken {
 		connsMu.Lock()
 		activeConns[slot] = nil
 		connsMu.Unlock()
-		return nil
+		return nil, nil
 	}
-	return c
+	return c, nil
 }
 
 func preparePipelineStmts(c *pgConn) error {
@@ -678,7 +680,14 @@ func main() {
 					latUS := uint64(time.Since(t0).Microseconds())
 					if berr != nil {
 						recordFailure(berr, uint64(*batchSize), ambig, latUS)
-						c = rollbackOrReconnect(c, workerID, activeConns, &connsMu, &stop, dial)
+						var derr error
+						c, derr = rollbackOrReconnect(c, workerID, activeConns, &connsMu, &stop, dial)
+						if derr != nil {
+							recordErr(derr)
+							if measure.Load() {
+								reconnectErrors.Add(1)
+							}
+						}
 						continue
 					}
 					if measure.Load() {
