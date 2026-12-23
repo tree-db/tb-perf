@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/big"
 	"math/rand/v2"
 	"slices"
 	"strconv"
@@ -207,24 +208,41 @@ func buildSelectInSQL(ids []uint64) string {
 
 // coalesceBatchDeltas aggregates net balance deltas per touched account across batch
 // without checking balances, deleting zero-delta accounts and returning sorted IDs.
+// It uses arbitrary-precision big.Int accumulation to avoid intermediate int64 wraparound
+// and returns an error if any final net delta overflows int64.
 // Coalescing guarantees each account appears at most once in UPDATE ... FROM (VALUES ...),
 // matching PostgreSQL's first-match semantics and preserving exact conservation of funds.
-func coalesceBatchDeltas(batch []transfer) (map[uint64]int64, []uint64) {
-	deltas := make(map[uint64]int64, len(batch))
+func coalesceBatchDeltas(batch []transfer) (map[uint64]int64, []uint64, error) {
+	accum := make(map[uint64]*big.Int, len(batch))
 	for _, t := range batch {
-		deltas[t.src] -= t.amt
-		deltas[t.dst] += t.amt
-	}
-	sortedIDs := make([]uint64, 0, len(deltas))
-	for id, d := range deltas {
-		if d != 0 {
-			sortedIDs = append(sortedIDs, id)
-		} else {
-			delete(deltas, id)
+		src := accum[t.src]
+		if src == nil {
+			src = new(big.Int)
+			accum[t.src] = src
 		}
+		src.Sub(src, big.NewInt(t.amt))
+
+		dst := accum[t.dst]
+		if dst == nil {
+			dst = new(big.Int)
+			accum[t.dst] = dst
+		}
+		dst.Add(dst, big.NewInt(t.amt))
+	}
+	deltas := make(map[uint64]int64, len(accum))
+	sortedIDs := make([]uint64, 0, len(accum))
+	for id, d := range accum {
+		if d.Sign() == 0 {
+			continue
+		}
+		if !d.IsInt64() {
+			return nil, nil, fmt.Errorf("net delta for account %d overflows int64: %s", id, d.String())
+		}
+		deltas[id] = d.Int64()
+		sortedIDs = append(sortedIDs, id)
 	}
 	slices.Sort(sortedIDs)
-	return deltas, sortedIDs
+	return deltas, sortedIDs, nil
 }
 
 func buildUpdateSQL(id uint64, delta int64) string {

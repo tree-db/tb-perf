@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -212,7 +213,10 @@ func TestCoalesceBatchDeltasAndBuildUpdateFromValuesSQL(t *testing.T) {
 		{src: 3, dst: 2, amt: 40},
 		{src: 1, dst: 2, amt: 10},
 	}
-	deltas, sortedIDs := coalesceBatchDeltas(batch)
+	deltas, sortedIDs, err := coalesceBatchDeltas(batch)
+	if err != nil {
+		t.Fatalf("coalesceBatchDeltas: %v", err)
+	}
 	if _, exists := deltas[3]; exists {
 		t.Fatalf("expected zero-delta account 3 to be omitted, got %v", deltas)
 	}
@@ -246,6 +250,39 @@ func TestCoalesceBatchDeltasAndBuildUpdateFromValuesSQL(t *testing.T) {
 	wantWrite := wantSQL + "; INSERT INTO transfers (source_id, dest_id, amount) VALUES (1,3,40),(3,2,40),(1,2,10)"
 	if gotWrite != wantWrite {
 		t.Fatalf("buildValuesBatchWriteSQL mismatch:\ngot:  %s\nwant: %s", gotWrite, wantWrite)
+	}
+
+	// Overflow test: final net delta exceeds int64 range.
+	overflowBatch := []transfer{
+		{src: 1, dst: 2, amt: math.MaxInt64},
+		{src: 1, dst: 2, amt: 1},
+	}
+	if _, _, err := coalesceBatchDeltas(overflowBatch); err == nil {
+		t.Fatalf("expected error when final net delta overflows int64")
+	}
+
+	// Intermediate overflow that cancels back into int64 range must succeed cleanly.
+	cancelBatch := []transfer{
+		{src: 1, dst: 2, amt: math.MaxInt64},
+		{src: 1, dst: 2, amt: 10},
+		{src: 2, dst: 1, amt: 10},
+	}
+	cd, cids, err := coalesceBatchDeltas(cancelBatch)
+	if err != nil {
+		t.Fatalf("expected canceling overflow batch to succeed, got %v", err)
+	}
+	if len(cids) != 2 || cd[1] != -math.MaxInt64 || cd[2] != math.MaxInt64 {
+		t.Fatalf("unexpected canceling deltas: ids=%v deltas=%v", cids, cd)
+	}
+}
+
+func TestResultCheckBalancesJSONSerialized(t *testing.T) {
+	data, err := json.Marshal(Result{Mode: modeValues, CheckBalances: false})
+	if err != nil {
+		t.Fatalf("marshal Result: %v", err)
+	}
+	if !strings.Contains(string(data), `"check_balances":false`) {
+		t.Fatalf("expected explicit check_balances:false in JSON, got %s", string(data))
 	}
 }
 
@@ -619,5 +656,117 @@ func TestRunValuesBatchAgainstMock(t *testing.T) {
 	_, _, _, err = runValuesBatch(c3, batch, false)
 	if !isBackpressureErr(err) {
 		t.Fatalf("expected backpressure error, got %v", err)
+	}
+}
+
+func startMockPGServerCustomQuery(t *testing.T, handler func(conn net.Conn, q string)) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				r := bufio.NewReader(c)
+				if err := readClientStartup(r); err != nil {
+					return
+				}
+				writePGFrame(c, 'R', []byte{0, 0, 0, 0})
+				writePGFrame(c, 'Z', []byte{'I'})
+				for {
+					var hdr [5]byte
+					if _, err := io.ReadFull(r, hdr[:]); err != nil {
+						return
+					}
+					mt := hdr[0]
+					ln := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
+					payload := make([]byte, ln)
+					if ln > 0 {
+						if _, err := io.ReadFull(r, payload); err != nil {
+							return
+						}
+					}
+					switch mt {
+					case 'X':
+						return
+					case 'Q':
+						q := strings.TrimSuffix(string(payload), "\x00")
+						handler(c, q)
+					}
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+func TestRunValuesBatchEdgeCases(t *testing.T) {
+	batch := []transfer{
+		{src: 1, dst: 2, amt: 30},
+		{src: 2, dst: 1, amt: 200},
+	}
+
+	// 1. UPDATE affected row count mismatch in unchecked mode must fail fast.
+	mismatchAddr, stopMismatch := startMockPGServerCustomQuery(t, func(c net.Conn, _ string) {
+		writePGFrame(c, 'C', []byte("BEGIN\x00"))
+		writePGFrame(c, 'C', []byte("UPDATE 1\x00")) // expected 2
+		writePGFrame(c, 'C', []byte("INSERT 0 2\x00"))
+		writePGFrame(c, 'C', []byte("COMMIT\x00"))
+		writePGFrame(c, 'Z', []byte{'I'})
+	})
+	defer stopMismatch()
+	c1, err := dialPG(mismatchAddr, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial mismatch mock: %v", err)
+	}
+	defer c1.close()
+	if _, _, ambig, err := runValuesBatch(c1, batch, false); err == nil || ambig {
+		t.Fatalf("expected non-ambiguous error on UPDATE row count mismatch, got ambig=%v err=%v", ambig, err)
+	}
+
+	// 2. ErrorResponse followed by immediate socket drop must preserve server *pgError (non-ambiguous) and mark c.broken=true.
+	errDropAddr, stopErrDrop := startMockPGServerCustomQuery(t, func(c net.Conn, _ string) {
+		writePGFrame(c, 'E', []byte("SERROR\x00C40001\x00Mcould not serialize access\x00\x00"))
+		_ = c.Close()
+	})
+	defer stopErrDrop()
+	c2, err := dialPG(errDropAddr, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial errDrop mock: %v", err)
+	}
+	defer c2.close()
+	if _, _, ambig, err := runValuesBatch(c2, batch, false); err == nil || ambig || !isConflict40001(err) || !c2.broken {
+		t.Fatalf("expected non-ambiguous 40001 with c.broken=true, got ambig=%v broken=%v err=%v", ambig, c2.broken, err)
+	}
+
+	// 3. CommandComplete(COMMIT) followed by immediate socket drop before ReadyForQuery counts as completed while marking c.broken=true.
+	commitDropAddr, stopCommitDrop := startMockPGServerCustomQuery(t, func(c net.Conn, _ string) {
+		writePGFrame(c, 'C', []byte("BEGIN\x00"))
+		writePGFrame(c, 'C', []byte("UPDATE 2\x00"))
+		writePGFrame(c, 'C', []byte("INSERT 0 2\x00"))
+		writePGFrame(c, 'C', []byte("COMMIT\x00"))
+		_ = c.Close()
+	})
+	defer stopCommitDrop()
+	c3, err := dialPG(commitDropAddr, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial commitDrop mock: %v", err)
+	}
+	defer c3.close()
+	comp, rej, ambig, err := runValuesBatch(c3, batch, false)
+	if err != nil || ambig || comp != 2 || rej != 0 || !c3.broken {
+		t.Fatalf("expected committed batch (comp=2, rej=0, ambig=false, err=nil, broken=true), got comp=%d rej=%d ambig=%v broken=%v err=%v",
+			comp, rej, ambig, c3.broken, err)
 	}
 }

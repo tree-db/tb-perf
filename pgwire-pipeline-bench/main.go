@@ -86,7 +86,10 @@ func runMultiRowBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 
 func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed, rejected uint64, ambiguous bool, err error) {
 	if !checkBalances {
-		deltas, sortedIDs := coalesceBatchDeltas(batch)
+		deltas, sortedIDs, cerr := coalesceBatchDeltas(batch)
+		if cerr != nil {
+			return 0, 0, false, cerr
+		}
 		plan := planBatchResult{
 			accepted:       batch,
 			deltas:         deltas,
@@ -96,8 +99,25 @@ func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed,
 		if writeSQL == "" {
 			return 0, 0, false, nil
 		}
-		if _, err = c.query("BEGIN; " + writeSQL + "; COMMIT"); err != nil {
-			return 0, 0, c.broken, err
+		qr, qerr := c.queryDetailed("BEGIN; " + writeSQL + "; COMMIT")
+		if qerr != nil {
+			// If the server sent CommandComplete(COMMIT) and no ErrorResponse before the socket
+			// dropped prior to ReadyForQuery, treat the batch as committed while c.broken stays true.
+			if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
+				if len(sortedIDs) > 0 {
+					if updated, ok := parseUpdateTagCount(qr.tags); ok && updated != uint64(len(sortedIDs)) {
+						return 0, 0, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
+					}
+				}
+				return uint64(len(batch)), 0, false, nil
+			}
+			ambig := c.broken && !isServerPGError(qerr)
+			return 0, 0, ambig, qerr
+		}
+		if len(sortedIDs) > 0 {
+			if updated, ok := parseUpdateTagCount(qr.tags); ok && updated != uint64(len(sortedIDs)) {
+				return 0, 0, false, fmt.Errorf("values UPDATE affected %d rows, expected %d (ensure all accounts exist via -init=true)", updated, len(sortedIDs))
+			}
 		}
 		return uint64(len(batch)), 0, false, nil
 	}
@@ -123,8 +143,11 @@ func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed,
 			return 0, 0, false, err
 		}
 	}
-	if _, err = c.query("COMMIT"); err != nil {
-		return 0, 0, c.broken, err
+	if qr, qerr := c.queryDetailed("COMMIT"); qerr != nil {
+		if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
+			return uint64(len(plan.accepted)), plan.rejected, false, nil
+		}
+		return 0, 0, c.broken && !isServerPGError(qerr), qerr
 	}
 	return uint64(len(plan.accepted)), plan.rejected, false, nil
 }
@@ -615,6 +638,7 @@ func main() {
 	res := Result{
 		Label:              *label,
 		Mode:               *mode,
+		CheckBalances:      *checkBalances || *mode != modeValues,
 		Addr:               *addr,
 		BatchSize:          *batchSize,
 		EffectiveBatchSize: effectiveBatchSize(comp+rej, bc),
@@ -651,8 +675,12 @@ func main() {
 		FirstError:         firstErr,
 	}
 
+	modeLabel := res.Mode
+	if res.Mode == modeValues {
+		modeLabel = fmt.Sprintf("%s check_balances=%v", res.Mode, res.CheckBalances)
+	}
 	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
-		res.Label, res.Mode, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
+		res.Label, modeLabel, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
 		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
 		res.Failed, res.Conflict40001, res.BackpressureErrors, res.OtherErrors, res.AmbiguousCommits,
 		res.BatchesCompleted, res.BatchesFailed,
