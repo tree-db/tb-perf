@@ -82,6 +82,7 @@ func verifyBalanceValue(rows [][]string, expected int64) (observed int64, ok boo
 type Result struct {
 	Label              string       `json:"label"`
 	Mode               string       `json:"mode"`
+	CheckBalances      bool         `json:"check_balances"`
 	Addr               string       `json:"addr"`
 	BatchSize          int          `json:"batch_size"`
 	EffectiveBatchSize float64      `json:"effective_batch_size"`
@@ -97,6 +98,7 @@ type Result struct {
 	RejectedPctExact   float64      `json:"rejected_pct_exact"`
 	Failed             uint64       `json:"failed"`
 	Conflict40001      uint64       `json:"conflict_40001"`
+	BackpressureErrors uint64       `json:"backpressure_errors,omitempty"`
 	OtherErrors        uint64       `json:"other_errors"`
 	AmbiguousCommits   uint64       `json:"ambiguous_commits"`
 	ReconnectErrors    uint64       `json:"reconnect_errors,omitempty"`

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -40,6 +41,23 @@ func isConflict40001(err error) bool {
 	return strings.Contains(msg, "40001") ||
 		strings.Contains(msg, "serialization failure") ||
 		strings.Contains(msg, "could not serialize")
+}
+
+func isBackpressureErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *pgError
+	if errors.As(err, &pe) && pe.Code == "XX000" {
+		msg := strings.ToLower(pe.Message)
+		if strings.Contains(msg, "immutable memtable capacity exhausted") ||
+			strings.Contains(msg, "backpressure") ||
+			strings.Contains(msg, "memtable") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "immutable memtable capacity exhausted")
 }
 
 func parsePGError(body []byte) *pgError {
@@ -171,9 +189,47 @@ func (c *pgConn) startup(user, db string) error {
 	}
 }
 
+func isServerPGError(err error) bool {
+	var pe *pgError
+	return errors.As(err, &pe)
+}
+
+func hasCommitTag(tags []string) bool {
+	for _, tag := range tags {
+		if strings.EqualFold(strings.TrimSpace(tag), "COMMIT") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseUpdateTagCount(tags []string) (uint64, bool) {
+	for _, tag := range tags {
+		fields := strings.Fields(tag)
+		if len(fields) == 2 && strings.EqualFold(fields[0], "UPDATE") {
+			n, err := strconv.ParseUint(fields[1], 10, 64)
+			if err == nil {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+type queryResult struct {
+	rows    [][]string
+	tags    []string
+	txState byte
+}
+
 func (c *pgConn) query(sql string) ([][]string, error) {
+	qr, err := c.queryDetailed(sql)
+	return qr.rows, err
+}
+
+func (c *pgConn) queryDetailed(sql string) (queryResult, error) {
 	if c.broken {
-		return nil, fmt.Errorf("connection closed after prior wire error")
+		return queryResult{}, fmt.Errorf("connection closed after prior wire error")
 	}
 	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
 	defer c.conn.SetDeadline(time.Time{})
@@ -184,27 +240,36 @@ func (c *pgConn) query(sql string) ([][]string, error) {
 	copy(buf[5:], sql)
 	buf[len(buf)-1] = 0
 	if _, err := c.conn.Write(buf); err != nil {
-		return nil, c.failIO(err)
+		return queryResult{}, c.failIO(err)
 	}
 
-	var rows [][]string
+	var qr queryResult
 	var firstErr error
 	for {
 		mt, body, err := c.readMsg()
 		if err != nil {
-			return nil, c.failIO(err)
+			_ = c.failIO(err)
+			if firstErr != nil {
+				return qr, firstErr
+			}
+			return qr, err
 		}
 		switch mt {
 		case 'D':
-			rows = append(rows, decodeDataRow(body))
+			qr.rows = append(qr.rows, decodeDataRow(body))
+		case 'C':
+			qr.tags = append(qr.tags, strings.TrimRight(string(body), "\x00"))
 		case 'E':
 			if firstErr == nil {
 				firstErr = parsePGError(body)
 			}
 		case 'Z':
-			return rows, firstErr
+			if len(body) > 0 {
+				qr.txState = body[0]
+			}
+			return qr, firstErr
 		default:
-			// Ignore T, C, N, I, etc.
+			// Ignore T, N, I, etc.
 		}
 	}
 }
