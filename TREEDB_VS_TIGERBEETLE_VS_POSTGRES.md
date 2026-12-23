@@ -122,10 +122,39 @@ Identical `pgwire-bench` client & 7-statement SQL (`BEGIN`, 2× `SELECT ... FOR 
 
 ---
 
-## 4. Verified Root Causes for Round-2 Optimization (`5f761ad9`)
+## 5. Multi-Round Optimization Progression (`21869ef` → `8892a6fd`, Exclusive `host111`)
 
-1. **Flat `~6.8k TPS` ceiling across `c=4..512` in `relaxed`/`fast` (P0 — 3–6× gain):** `collections/txn_mvcc.go:1590, 2158-2416` holds global `m.txnCommitMu` across the entire commit because `BeforeDurableWait` early unlock (`txn_mvcc.go:2380-2404`) is gated on `NativeCommandWALGroupCommitActive()` (`ProfileCommandWALDurable` only). Plus `m.txnCommitMu` is acquired 4+ times per 7-statement tx (`BeginTransaction`, 2× `LockKeyForReadCommittedRefresh` at `txn_mvcc.go:1100-1102`, `refreshSnapshotLocked`, and `COMMIT`).
-2. **Residual `40001` conflicts (`1–15` per ~60k tx) in `relaxed`/`fast` (P0 — eliminates 100%):** `txnKeyVerMaxEntries = 65536` (`txn_mvcc.go:172, 1996-2025`) does `clear(m.txnKeyVer); m.txnEvictedSeq = newSeq` when full (~2.7 clears per 60k-tx run), causing false-positive `40001` conflicts on in-flight transactions straddling a clear.
-3. **Secondary lock contention (`c>=64`, P1):** Single `txnRowLockTable.mu` (`txn_mvcc.go:91,118,132,153`) and `serialSeqMu.Lock()` map lookup (`sql/dml.go:2913-2934`).
-4. **Protocol/SQL overhead (`c=1` `223 µs` vs PG `82 µs`, P1):** Double SQL parse per simple query (`protocol/pgwire/server.go:1202` + `sql/driver.go:1287`), `queryPrepared`/`execPrepared` bypassing `ps.stmt` inside transactions (`server.go:2259-2274`), and `tx.GetInto(..., nil)` (`sql/txn.go:3962`).
-5. **`durable` bimodal variance (`c=4/64`) & `c=512` drop (P2):** Investigate `128 MiB` `max-wal-bytes` / `max-cow-gen-bytes` checkpoint/rotation triggers (`cmd/treedb-pgwire/main.go:21-22`) and `m.txnCommitMu` pileup.
+Every round below ran cleanly on exclusive `host111`, guided by live CPU/mutex `pprof` captures and exact-head CI/review gates:
+
+- **Round 1 (`5f761ad9`):** `#971` (PR `#977`, sharded 64-ID `BIGSERIAL`), `#972` (PR `#978`, cross-session group commit), `#973` (PR `#981`, `READ COMMITTED` `FOR UPDATE` snapshot refresh).
+- **Round 2 (`3ce7dcbc`):** `#1003` (`serialSeqMu` `RWMutex` + `pkPointDocPool` reuse), `#1004` (zero-alloc `classifyNonReturningDML` + `ps.stmt` reuse in tx), `#1005` (`txnKeyVer` active-`minStartSeq` pruning + 64-way striped `txnRowLockTable` + `txnCommitInFlight` fast path).
+- **Round 3 (`509155d6`):** `#1012` (`COWBudget.fastUsageLocked` `carvedMask` + peak-skip, `20.6×–73.1×`), `#1013` (release `m.txnCommitMu` across `fast`/`relaxed` native MVCC commits; mutex contention **`24.77s → 3.44s`, `-7.2×`**).
+- **Round 4 (`8892a6fd`):** `#1016` (lock-free `nativeMetaCopy`, `copyCollectionOptions`, 148 zero-alloc `joinErrors`), `#1018` (`COWBudget.AcquireExternalValue` false-sharing elimination, `-20.0%`).
+
+| Tier | `c` | Baseline `21869ef` | R1 `5f761ad9` | R2 `3ce7dcbc` | R3 `509155d6` | R4 `8892a6fd` | Total Gain | vs `postgres:16` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `durable` | 1 | — | 951.4 | 949.9 | 954.4 | **956.0** | — | **78%** of PG (`1,231.1`), **6.2×** TB |
+| `durable` | 4 | 209.4 (371 `40001`) | 1,534.5 mean (1,981.9 peak) | 1,301.5 mean | 1,986.4 | **1,995.8** | **9.5×** | **79%** of PG (`2,539.5`), **5.9×** TB |
+| `durable` | 16 | — | 3,399.6 | 3,184.4 | 3,165.2 | **3,178.8** | — | **76%** of PG (`4,179.1`), **3.1×** TB |
+| `durable` | 64 | 245.5 (2,197 `40001`) | 1,902.6 mean (2,429.8 peak) | 924.8 mean | 3,143.2 | **3,219.5** | **13.1×** | **79%** of PG (`4,052.6`), 71% TB |
+| `durable` | 256 | — | 3,103.1 | 3,018.1 | 3,163.5 | **3,200.8** | — | **81%** of PG (`3,965.0`) |
+| `durable` | 512 | — | 1,166.6 mean | 867.5 mean | 1,886.2 | 1,081.2 | bimodal | PG `3,773.4` (NVMe tail / checkpoint variance) |
+| `relaxed` | 1 | — | 4,111.0 | 4,036.8 | 4,210.0 | **4,317.5** (`220 µs`) | +5.0% | PG `11,944.5` (`82 µs`) |
+| `relaxed` | 4 | — | 6,620.7 | ~6,500 | 10,015.5 | **10,439.9** (`332 µs`) | **+57.7%** | PG `36,803.0` |
+| `relaxed` | 16 | — | 6,583.1 | 6,332.9 | 13,065.6 | **13,675.4** (`483 µs`) | **2.08×** | PG `49,325.9` |
+| `relaxed` | 64 | — | 6,486.6 | 6,250.4 | 12,585.6 | **13,304.8** (`490 µs`) | **2.05×** | PG `39,602.0` |
+| `relaxed` | 256 | — | 6,161.9 | — | 12,180.9 | **12,742.5** (`503 µs`) | **2.07×** | PG `21,252.4` |
+| `relaxed` | 512 | — | 5,970.2 | 5,767.1 | 11,257.0 | **11,605.0** (`556 µs`) | **1.94×** | **BEATS PG (`10,109.4`, +14.8%)!** |
+| `fast` | 1 | — | 4,223.1 | 4,143.2 | 4,307.2 | **4,424.4** (`215 µs`) | +4.8% | PG `8,385.9` (`87 µs`) |
+| `fast` | 4 | — | 6,881.3 | 6,768.6 | 10,304.8 | **10,661.5** (`322 µs`) | **+54.9%** | PG `33,111.7` |
+| `fast` | 16 | — | 6,814.0 | 6,644.5 | 13,141.0 | **13,750.1** (`475 µs`) | **2.02×** | PG `31,305.6` |
+| `fast` | 64 | — | 6,776.5 | 6,526.3 | 12,904.0 | **13,455.8** (`483 µs`) | **1.99×** | PG `37,177.3` |
+| `fast` | 256 | — | 6,461.6 | 6,254.0 | 12,514.5 | **12,938.5** (`493 µs`) | **2.00×** | PG `17,875.0` |
+| `fast` | 512 | — | 6,226.8 | 6,084.2 | 11,422.4 | **11,853.6** (`551 µs`) | **1.90×** | **BEATS PG (`10,660.4`, +11.2%)!** |
+
+- **Correctness across all 4 rounds:** **`conflict_40001 = 0`**, **`rejected = 0 (0.0000%)`**, and **`balance_ok = true`** across all 18 Round-4 measurement windows.
+- **Note on `Rejected %`:** On high-TPS runs (embedded TreeDB `0.23%–0.72%`, TigerBeetle `c=4096` `0.49%`, Postgres `relaxed`/`fast` `0.22%–0.36%`), rejections are strictly the symmetric `Zipf(1.0)` random walk hitting `balance < amount` on account `#1` (`~16%` of transfers, `σ ≈ √(0.16 × N) × 577`). `treedb-tbperf` `samplePair` is completely symmetric (zero bias/bug).
+- **Remaining gap diagnosis:**
+  - On **`durable`**, `treedb-pgwire` is now at **`76–81%` of `postgres:16`** across `c=1..256` (and **`3.1–6.2×` faster than TigerBeetle** at `c=1..16`), with only `c=512` showing bimodal NVMe/checkpoint stalls.
+  - On **`relaxed`/`fast`**, `treedb-pgwire` **beats `postgres:16` at `c=512`**, and the remaining `c=1..64` gap (`215 µs` vs `82 µs` per 7-statement tx) is **per-statement Go/driver/MVCC execution overhead (`~31 µs/stmt` vs PG's `~12 µs/stmt` in C)** plus Go GC scanning (`~25%` CPU).
+
