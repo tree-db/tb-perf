@@ -99,6 +99,7 @@ type Result struct {
 	Conflict40001      uint64       `json:"conflict_40001"`
 	OtherErrors        uint64       `json:"other_errors"`
 	AmbiguousCommits   uint64       `json:"ambiguous_commits"`
+	ReconnectErrors    uint64       `json:"reconnect_errors,omitempty"`
 	BatchesCompleted   uint64       `json:"batches_completed"`
 	BatchesFailed      uint64       `json:"batches_failed"`
 	LatencyP50US       uint64       `json:"latency_p50_us"`

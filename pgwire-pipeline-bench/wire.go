@@ -297,32 +297,51 @@ func (c *pgConn) writeSync() error {
 	return c.writeMsg('S', nil)
 }
 
+type syncResult struct {
+	results [][][]string
+	tags    []string
+	txState byte
+}
+
 // flushSync flushes buffered extended-query messages and reads all responses up to ReadyForQuery ('Z').
 // It returns one [][]string slice per executed command that emitted DataRow messages (or CommandComplete).
 func (c *pgConn) flushSync() ([][][]string, error) {
+	sr, err := c.flushSyncDetailed()
+	return sr.results, err
+}
+
+// flushSyncDetailed flushes buffered extended-query messages and returns row sets, command tags,
+// and the ReadyForQuery ('Z') transaction status byte ('I', 'T', or 'E').
+func (c *pgConn) flushSyncDetailed() (syncResult, error) {
 	if c.broken {
-		return nil, fmt.Errorf("connection closed after prior wire error")
+		return syncResult{}, fmt.Errorf("connection closed after prior wire error")
 	}
 	_ = c.conn.SetDeadline(time.Now().Add(30 * time.Second))
 	defer c.conn.SetDeadline(time.Time{})
 
 	if err := c.bw.Flush(); err != nil {
-		return nil, c.failIO(err)
+		return syncResult{}, c.failIO(err)
 	}
 
-	var results [][][]string
+	var sr syncResult
 	var cur [][]string
 	var firstErr error
 	for {
 		mt, body, err := c.readMsg()
 		if err != nil {
-			return nil, c.failIO(err)
+			return sr, c.failIO(err)
 		}
 		switch mt {
 		case 'D':
 			cur = append(cur, decodeDataRow(body))
-		case 'C', 'I':
-			results = append(results, cur)
+		case 'C':
+			tag := strings.TrimRight(string(body), "\x00")
+			sr.tags = append(sr.tags, tag)
+			sr.results = append(sr.results, cur)
+			cur = nil
+		case 'I':
+			sr.tags = append(sr.tags, "")
+			sr.results = append(sr.results, cur)
 			cur = nil
 		case 'E':
 			if firstErr == nil {
@@ -330,7 +349,10 @@ func (c *pgConn) flushSync() ([][][]string, error) {
 			}
 			cur = nil
 		case 'Z':
-			return results, firstErr
+			if len(body) > 0 {
+				sr.txState = body[0]
+			}
+			return sr, firstErr
 		default:
 			// Ignore '1' (ParseComplete), '2' (BindComplete), '3' (CloseComplete), 'T', 'n', 'N', 's'.
 		}

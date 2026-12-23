@@ -257,6 +257,10 @@ func readClientStartup(r *bufio.Reader) error {
 }
 
 func startMockPGServer(t *testing.T) (string, func()) {
+	return startMockPGServerWithCommit(t, "COMMIT", 'I')
+}
+
+func startMockPGServerWithCommit(t *testing.T, commitTag string, txState byte) (string, func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -279,6 +283,8 @@ func startMockPGServer(t *testing.T) (string, func()) {
 				// AuthOk + ReadyForQuery('I')
 				writePGFrame(c, 'R', []byte{0, 0, 0, 0})
 				writePGFrame(c, 'Z', []byte{'I'})
+				var lastBoundStmt string
+				portalStmts := make(map[string]string)
 
 				for {
 					var hdr [5]byte
@@ -309,13 +315,34 @@ func startMockPGServer(t *testing.T) (string, func()) {
 					case 'P':
 						writePGFrame(c, '1', nil)
 					case 'B':
+						// Extract portal and statement names from Bind payload.
+						parts := strings.SplitN(string(payload), "\x00", 3)
+						if len(parts) >= 2 {
+							portalStmts[parts[0]] = parts[1]
+							lastBoundStmt = parts[1]
+						}
 						writePGFrame(c, '2', nil)
 					case 'E':
-						// Emit a balance row when sel_bal is executed (portal is unnamed, simple heuristic).
-						writePGFrame(c, 'D', encodeDataRow("100"))
-						writePGFrame(c, 'C', []byte("OK\x00"))
+						portal := strings.SplitN(string(payload), "\x00", 2)[0]
+						stmt := portalStmts[portal]
+						if stmt == "" {
+							stmt = lastBoundStmt
+						}
+						switch stmt {
+						case "sel_bal":
+							writePGFrame(c, 'D', encodeDataRow("100"))
+							writePGFrame(c, 'C', []byte("SELECT 1\x00"))
+						case "tx_commit":
+							writePGFrame(c, 'C', []byte(commitTag+"\x00"))
+						default:
+							writePGFrame(c, 'C', []byte("OK\x00"))
+						}
 					case 'S':
-						writePGFrame(c, 'Z', []byte{'I'})
+						state := byte('I')
+						if lastBoundStmt == "tx_commit" {
+							state = txState
+						}
+						writePGFrame(c, 'Z', []byte{state})
 					}
 				}
 			}(conn)
@@ -356,5 +383,31 @@ func TestRunMultiRowAndPipelineBatchesAgainstMock(t *testing.T) {
 	if err != nil || ambig || comp != 1 || rej != 1 {
 		t.Fatalf("runPipelineBatch = (comp=%d rej=%d ambig=%v err=%v), want (1, 1, false, nil)",
 			comp, rej, ambig, err)
+	}
+}
+
+func TestRunPipelineBatchRejectsNonCommitOrNonIdle(t *testing.T) {
+	batch := []transfer{{src: 1, dst: 2, amt: 10}}
+
+	addrRB, stopRB := startMockPGServerWithCommit(t, "ROLLBACK", 'I')
+	defer stopRB()
+	c1, err := dialPG(addrRB, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial rollback mock: %v", err)
+	}
+	defer c1.close()
+	if _, _, _, err := runPipelineBatch(c1, batch); err == nil {
+		t.Fatalf("expected error when pipeline commit returns ROLLBACK tag")
+	}
+
+	addrT, stopT := startMockPGServerWithCommit(t, "COMMIT", 'T')
+	defer stopT()
+	c2, err := dialPG(addrT, "postgres", "postgres")
+	if err != nil {
+		t.Fatalf("dial non-idle mock: %v", err)
+	}
+	defer c2.close()
+	if _, _, ambig, err := runPipelineBatch(c2, batch); err == nil || !ambig {
+		t.Fatalf("expected ambiguous error when pipeline commit returns tx_state='T', got ambig=%v err=%v", ambig, err)
 	}
 }

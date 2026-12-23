@@ -178,8 +178,19 @@ func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 	if err = c.writeSync(); err != nil {
 		return 0, 0, false, err
 	}
-	if _, err = c.flushSync(); err != nil {
+	res2, err := c.flushSyncDetailed()
+	if err != nil {
 		return 0, 0, c.broken, err
+	}
+	if len(res2.tags) == 0 || !strings.EqualFold(strings.TrimSpace(res2.tags[len(res2.tags)-1]), "COMMIT") {
+		lastTag := ""
+		if len(res2.tags) > 0 {
+			lastTag = res2.tags[len(res2.tags)-1]
+		}
+		return 0, 0, false, fmt.Errorf("pipeline commit did not return COMMIT tag (got %q, tx_state=%q)", lastTag, string(res2.txState))
+	}
+	if res2.txState != 'I' {
+		return 0, 0, true, fmt.Errorf("pipeline commit ended with non-idle tx_state=%q", string(res2.txState))
 	}
 	return uint64(len(plan.accepted)), plan.rejected, false, nil
 }
@@ -296,7 +307,7 @@ func main() {
 
 	var stop, measure atomic.Bool
 	var completed, rejected, failed atomic.Uint64
-	var conflict40001, otherErrors, ambiguousCommits atomic.Uint64
+	var conflict40001, otherErrors, ambiguousCommits, reconnectErrors atomic.Uint64
 	var batchesCompleted, batchesFailed atomic.Uint64
 	var firstErrMu sync.Mutex
 	var firstErr string
@@ -413,7 +424,11 @@ func main() {
 				if c == nil || c.broken {
 					nc, derr := dialPG(*addr, *user, *db)
 					if derr != nil {
-						recordFailure(derr, uint64(*batchSize), false, 0)
+						recordErr(derr)
+						if measure.Load() {
+							reconnectErrors.Add(1)
+						}
+						time.Sleep(10 * time.Millisecond)
 						continue
 					}
 					c = nc
@@ -562,6 +577,7 @@ func main() {
 		Conflict40001:      conflict40001.Load(),
 		OtherErrors:        otherErrors.Load(),
 		AmbiguousCommits:   ambiguousCommits.Load(),
+		ReconnectErrors:    reconnectErrors.Load(),
 		BatchesCompleted:   bc,
 		BatchesFailed:      bf,
 		LatencyP50US:       transferStats.P50US,
