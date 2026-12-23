@@ -18,6 +18,7 @@ import (
 const (
 	modeMultiRow = "multi-row"
 	modePipeline = "pipeline"
+	modeValues   = "values"
 )
 
 func preparePipelineStmts(c *pgConn) error {
@@ -73,6 +74,51 @@ func runMultiRowBatch(c *pgConn, batch []transfer) (completed, rejected uint64, 
 		return 0, 0, false, err
 	}
 	if writeSQL := buildBatchWriteSQL(plan); writeSQL != "" {
+		if _, err = c.query(writeSQL); err != nil {
+			return 0, 0, false, err
+		}
+	}
+	if _, err = c.query("COMMIT"); err != nil {
+		return 0, 0, c.broken, err
+	}
+	return uint64(len(plan.accepted)), plan.rejected, false, nil
+}
+
+func runValuesBatch(c *pgConn, batch []transfer, checkBalances bool) (completed, rejected uint64, ambiguous bool, err error) {
+	if !checkBalances {
+		deltas, sortedIDs := coalesceBatchDeltas(batch)
+		plan := planBatchResult{
+			accepted:       batch,
+			deltas:         deltas,
+			sortedDeltaIDs: sortedIDs,
+		}
+		writeSQL := buildValuesBatchWriteSQL(plan)
+		if writeSQL == "" {
+			return 0, 0, false, nil
+		}
+		if _, err = c.query("BEGIN; " + writeSQL + "; COMMIT"); err != nil {
+			return 0, 0, c.broken, err
+		}
+		return uint64(len(batch)), 0, false, nil
+	}
+
+	ids := sortedUniqueAccounts(batch)
+	if _, err = c.query("BEGIN"); err != nil {
+		return 0, 0, false, err
+	}
+	rows, err := c.query(buildSelectInSQL(ids))
+	if err != nil {
+		return 0, 0, false, err
+	}
+	balances, err := parseIDBalanceRows(rows)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	plan, err := planBatch(batch, balances)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if writeSQL := buildValuesBatchWriteSQL(plan); writeSQL != "" {
 		if _, err = c.query(writeSQL); err != nil {
 			return 0, 0, false, err
 		}
@@ -200,7 +246,8 @@ func main() {
 	user := flag.String("user", "postgres", "PG user")
 	db := flag.String("db", "postgres", "PG database")
 	label := flag.String("label", "treedb_pgwire_pipeline", "Label for output")
-	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline")
+	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline | values")
+	checkBalances := flag.Bool("check-balances", true, "Check source balances with SELECT ... FOR UPDATE before writes (applies to -mode values)")
 	batchSize := flag.Int("batch-size", 64, "Transfers per batched transaction/pipeline")
 	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers")
 	numAccounts := flag.Uint64("num-accounts", 1000, "Number of accounts")
@@ -215,8 +262,8 @@ func main() {
 	output := flag.String("output", "", "JSON output path")
 	flag.Parse()
 
-	if *mode != modeMultiRow && *mode != modePipeline {
-		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q or %q\n", *mode, modeMultiRow, modePipeline)
+	if *mode != modeMultiRow && *mode != modePipeline && *mode != modeValues {
+		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q, %q, or %q\n", *mode, modeMultiRow, modePipeline, modeValues)
 		os.Exit(1)
 	}
 	if *batchSize <= 0 {
@@ -307,7 +354,7 @@ func main() {
 
 	var stop, measure atomic.Bool
 	var completed, rejected, failed atomic.Uint64
-	var conflict40001, otherErrors, ambiguousCommits, reconnectErrors atomic.Uint64
+	var conflict40001, backpressureErrors, otherErrors, ambiguousCommits, reconnectErrors atomic.Uint64
 	var batchesCompleted, batchesFailed atomic.Uint64
 	var firstErrMu sync.Mutex
 	var firstErr string
@@ -332,8 +379,14 @@ func main() {
 	wg.Add(*concurrency)
 
 	runBatch := runMultiRowBatch
-	if *mode == modePipeline {
+	switch *mode {
+	case modePipeline:
 		runBatch = runPipelineBatch
+	case modeValues:
+		cb := *checkBalances
+		runBatch = func(c *pgConn, batch []transfer) (uint64, uint64, bool, error) {
+			return runValuesBatch(c, batch, cb)
+		}
 	}
 
 	for w := 0; w < *concurrency; w++ {
@@ -412,6 +465,8 @@ func main() {
 				failed.Add(count)
 				if isConflict40001(err) {
 					conflict40001.Add(count)
+				} else if isBackpressureErr(err) {
+					backpressureErrors.Add(count)
 				} else {
 					otherErrors.Add(count)
 				}
@@ -575,6 +630,7 @@ func main() {
 		RejectedPctExact:   rejPctExact,
 		Failed:             fail,
 		Conflict40001:      conflict40001.Load(),
+		BackpressureErrors: backpressureErrors.Load(),
 		OtherErrors:        otherErrors.Load(),
 		AmbiguousCommits:   ambiguousCommits.Load(),
 		ReconnectErrors:    reconnectErrors.Load(),
@@ -595,10 +651,10 @@ func main() {
 		FirstError:         firstErr,
 	}
 
-	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
 		res.Label, res.Mode, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
 		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
-		res.Failed, res.Conflict40001, res.OtherErrors, res.AmbiguousCommits,
+		res.Failed, res.Conflict40001, res.BackpressureErrors, res.OtherErrors, res.AmbiguousCommits,
 		res.BatchesCompleted, res.BatchesFailed,
 		res.LatencyPerTransfer.P50US, res.LatencyPerTransfer.P95US, res.LatencyPerTransfer.P99US, res.LatencyPerTransfer.P999US,
 		res.LatencyPerBatch.P50US, res.LatencyPerBatch.P95US, res.LatencyPerBatch.P99US, res.LatencyPerBatch.P999US,

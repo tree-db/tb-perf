@@ -205,11 +205,65 @@ func buildSelectInSQL(ids []uint64) string {
 	return sb.String()
 }
 
+// coalesceBatchDeltas aggregates net balance deltas per touched account across batch
+// without checking balances, deleting zero-delta accounts and returning sorted IDs.
+// Coalescing guarantees each account appears at most once in UPDATE ... FROM (VALUES ...),
+// matching PostgreSQL's first-match semantics and preserving exact conservation of funds.
+func coalesceBatchDeltas(batch []transfer) (map[uint64]int64, []uint64) {
+	deltas := make(map[uint64]int64, len(batch))
+	for _, t := range batch {
+		deltas[t.src] -= t.amt
+		deltas[t.dst] += t.amt
+	}
+	sortedIDs := make([]uint64, 0, len(deltas))
+	for id, d := range deltas {
+		if d != 0 {
+			sortedIDs = append(sortedIDs, id)
+		} else {
+			delete(deltas, id)
+		}
+	}
+	slices.Sort(sortedIDs)
+	return deltas, sortedIDs
+}
+
 func buildUpdateSQL(id uint64, delta int64) string {
 	if delta < 0 {
 		return fmt.Sprintf("UPDATE accounts SET balance = balance - %d WHERE id = %d", -delta, id)
 	}
 	return fmt.Sprintf("UPDATE accounts SET balance = balance + %d WHERE id = %d", delta, id)
+}
+
+// buildUpdateFromValuesSQL builds a single PK-point-lookup UPDATE ... FROM (VALUES ...)
+// statement for unique sorted (id, net_delta) pairs, omitting zero-delta entries.
+func buildUpdateFromValuesSQL(sortedIDs []uint64, deltas map[uint64]int64) string {
+	if len(sortedIDs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.Grow(128 + len(sortedIDs)*18)
+	sb.WriteString("UPDATE accounts SET balance = balance + v.delta FROM (VALUES ")
+	wrote := false
+	for _, id := range sortedIDs {
+		d := deltas[id]
+		if d == 0 {
+			continue
+		}
+		if wrote {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('(')
+		sb.WriteString(strconv.FormatUint(id, 10))
+		sb.WriteByte(',')
+		sb.WriteString(strconv.FormatInt(d, 10))
+		sb.WriteByte(')')
+		wrote = true
+	}
+	if !wrote {
+		return ""
+	}
+	sb.WriteString(") AS v(id, delta) WHERE accounts.id = v.id")
+	return sb.String()
 }
 
 func buildMultiRowInsertSQL(accepted []transfer) string {
@@ -240,6 +294,22 @@ func buildBatchWriteSQL(plan planBatchResult) string {
 			sb.WriteString("; ")
 		}
 		sb.WriteString(buildUpdateSQL(id, plan.deltas[id]))
+		wrote = true
+	}
+	if len(plan.accepted) > 0 {
+		if wrote {
+			sb.WriteString("; ")
+		}
+		sb.WriteString(buildMultiRowInsertSQL(plan.accepted))
+	}
+	return sb.String()
+}
+
+func buildValuesBatchWriteSQL(plan planBatchResult) string {
+	var sb strings.Builder
+	wrote := false
+	if upd := buildUpdateFromValuesSQL(plan.sortedDeltaIDs, plan.deltas); upd != "" {
+		sb.WriteString(upd)
 		wrote = true
 	}
 	if len(plan.accepted) > 0 {

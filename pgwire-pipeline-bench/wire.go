@@ -42,6 +42,23 @@ func isConflict40001(err error) bool {
 		strings.Contains(msg, "could not serialize")
 }
 
+func isBackpressureErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pe *pgError
+	if errors.As(err, &pe) && pe.Code == "XX000" {
+		msg := strings.ToLower(pe.Message)
+		if strings.Contains(msg, "immutable memtable capacity exhausted") ||
+			strings.Contains(msg, "backpressure") ||
+			strings.Contains(msg, "memtable") {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "immutable memtable capacity exhausted")
+}
+
 func parsePGError(body []byte) *pgError {
 	pe := &pgError{}
 	i := 0
