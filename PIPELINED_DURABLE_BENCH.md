@@ -1,6 +1,8 @@
 # Pipelined / Batched Durable TCP Benchmark (`pgwire-pipeline-bench`)
 
-This document describes the standalone **batched / pipelined durable TCP** benchmark harness ([`pgwire-pipeline-bench/`](pgwire-pipeline-bench/)) added for [`tree-db/treedb#1024`](https://github.com/tree-db/treedb/issues/1024) (parent tracker [`tree-db/treedb#1019`](https://github.com/tree-db/treedb/issues/1019)).
+This document describes the standalone **batched / pipelined durable TCP** benchmark harness ([`pgwire-pipeline-bench/`](pgwire-pipeline-bench/)) added for [`tree-db/treedb#1024`](https://github.com/tree-db/treedb/issues/1024) (parent tracker [`tree-db/treedb#1019`](https://github.com/tree-db/treedb/issues/1019)) and extended with `-mode batcher` in [`tree-db/treedb#1155`](https://github.com/tree-db/treedb/issues/1155) ([`tree-db/tb-perf#6`](https://github.com/tree-db/tb-perf/pull/6)).
+
+For the full frozen Wave 3 `host111` results (`c = 1..4096`, `treedb-pgwire` vs `postgres:16` vs `tigerbeetle:0.16.78`, plus `strace -f` durability audit and separated embedded reference), see **[`TREEDB_VS_TIGERBEETLE_VS_POSTGRES.md` Section 7](TREEDB_VS_TIGERBEETLE_VS_POSTGRES.md#7-wave-3-full-local-tcp-matrix-1149--1156-treedbd4f87f69-tb-perfeb863ff4-exclusive-host111)**.
 
 It exists so that `tb-perf` keeps **apples-to-apples** comparisons strictly separated instead of mixing single-statement TCP transactions with batched RPC engines.
 
