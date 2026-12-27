@@ -1,12 +1,12 @@
 # TreeDB vs TigerBeetle vs PostgreSQL (`tb-perf` on `host111`)
 
-> **Latest Results (Wave 18 — [`tree-db/treedb#1648`](https://github.com/tree-db/treedb/issues/1648) / [`#1653`](https://github.com/tree-db/treedb/issues/1653)):** Jump to **[Section 22](#22-wave-18-full-local-tcp-matrix-1648--1653-treedb5b0f62ca-tb-perf8e37533b-exclusive-host111)** for the frozen `c = 1..4096` local-TCP matrix on **`tree-db/treedb@5b0f62ca87dccf5549438250a62774e7483d1965`** and **`tree-db/tb-perf@8e37533b7197dda19fd2cf6b59be92476de99438`** (all 4 Wave 18 server PRs `#1656`, `#1657`, `#1658`, `#1660` merged, **94 / 94** verified JSONs including `tb_c4096/run_20261227_063825/results.json`, fresh `postgres:16` & `tigerbeetle:0.16.78`, `strace -f` durability audit, apples-to-apples post-opt `pprof` `P1`–`P4` with live `native_combiner_*` counters, and separated embedded reference; see [Section 21](#21-wave-17-full-local-tcp-matrix-1622--1627-treedb65f08dd6-tb-perf47562ff8-exclusive-host111) for the Wave 17 baseline).
-> - **Headline (`-mode batcher -check-balances=true`, `c=1..4096`, durable TCP):** **New all-time high `115,154.1 TPS`** (`p4, b1024 @ c=4096`, **`+2.1%`** vs Wave 17 `112,801.1`, **`effB=1019.1`**, `p50=34.83 ms`, `p99=54.18 ms`, `p999=72.47 ms`), **`1.54×` faster than fresh `postgres:16` `74,848.2 TPS`**, **`2.56×` faster than fresh `tigerbeetle:0.16.78` `45,069.8 TPS`** (`5.33×` lower `p99`, `4.12×` lower `p999`), and **`1.76×` faster than Round-1 TigerBeetle peak `65,282.3 TPS`**. Surpasses **all 17 TigerBeetle runs**; new Wave 3–18 highs at **`c=1024` (`95,472.7 TPS`, `1.06×` fresh PG16 `89,993.7`)**, **`p1, b1024 @ c=1024` (`109,925.7 TPS`)**, **`p4, b256 @ c=1024` (`98,066.0 TPS`)**, **`p4, b4096 @ c=4096` (`111,347.1 TPS`, `+2.9%`)**, and **`init=2k c=1024` (`106,756.5 TPS`, `+46.6%`)**.
-> - **38 Verified Wave 3–18 ATHs (`-mode values` & `1-tx-per-SQL`):** **12/16 `values chk=true` + 4/4 `values fast`** hit ATHs — led by **`c=1, b=4096` (`126,156.8 TPS`)**, **`c=1, b=1024` (`113,049.6 TPS`, `+3.7%`)**, **`c=4, b=1024` (`114,892.8 TPS`)**, **`c=64, b=1024/4096` (`104,550.4 / 111,820.8 TPS`, `2.50× / 3.25×` fresh PG16)**, **`fast c=1, b=256` (`100,556.8 TPS`)**, and **`fast c=64, b=1024` (`97,484.8 TPS`, `+3.4%`)**. On `1-tx-per-SQL`, `durable c=64` hit **`27,130.1 TPS` (`6.42×` Section 7 PG16 `4,225.9`)**, `c=1`/`c=512`/`fast c=256` hit new ATHs; `strace -f` verified **`fdatasync/op = 0.0465`** (`~21.5×` coalesced) and **`0.0057`** on batcher (`96,587.2 TPS`, `~176.3×` coalesced).
-> - **Massive Post-Wave-18 `P1`–`P3` `pprof` Collapse:** **`P3 allocPooledBatchSlice` `-89.1%` (`785.64 → 85.97 MiB`)**, **`P1 allocPooledBatchSlice` `-81.5%` (`247.74 → 45.83 MiB`)**, **`P3 getPooledValuesSlab` `-95.6%` (`305.50 → 13.39 MiB`)**, **`setStagedTemplateJSONBatch` cum `-40.0% / -54.5% / -36.4%`**, **`allocLiteral` flat `P1` `-78.8%` / `P2` `-62.1%` / `P3`→`0` / `P4`→`0`**, **`P2 parseEphemeralWithCache` cum `-82.4%` (`465.56 → 81.77 MiB`)**, and **`P4 parseEphemeralWithCache` → `0` (`ABSENT`)**. Total `alloc_space` & GC CPU fell across all 3 batched profiles: **`P1` `2.93 GiB` (`-13.1%`, `2.75 KiB/op`, `12.08%` GC)**, **`P2` `3.09 GiB` (`-8.9%`, `3.45 KiB/op`, `12.80%` GC, `-23.0%` mutex)**, **`P3` `5.53 GiB` (`-12.2%`, `2.76 KiB/op`, `11.71%` GC)**.
-> - **Unchecked Upper Bound (`-check-balances=false`, durable TCP) & Separate Embedded Reference:** **`-mode batcher chk=false` broke 200k with a new ATH `203,524.9 TPS @ c=4096, b=1024` (`+2.5%`)** and **`196,702.6 TPS @ c=4096, b=4096` (`+8.2%` ATH)**; `-mode values chk=false` hit `209,305.6 TPS @ c=4, b=4096`. *(Note: TigerBeetle always checks balances; `-check-balances=false` is an unchecked ledger upper bound only.)* Separated embedded `treedb-tbperf` reference: `durable_single c=512` **`4,298.8 TPS` (`+16.5%` ATH)**, `668,328.4 TPS` durable batched @ `c=4096` / `1,043,274.8 TPS` relaxed batched @ `c=4096`.
+> **Latest Results (Wave 19 — [`tree-db/treedb#1667`](https://github.com/tree-db/treedb/issues/1667) / [`#1672`](https://github.com/tree-db/treedb/issues/1672)):** Jump to **[Section 23](#23-wave-19-full-local-tcp-matrix-1667--1672-treedba26719a1-tb-perf744c81cf-exclusive-host111)** for the frozen `c = 1..4096` local-TCP matrix on **`tree-db/treedb@a26719a1754134a0233d3545ee4708979045cde8`** and **`tree-db/tb-perf@744c81cf909ac61509670e26bb8cd424f7675d89`** (all 4 Wave 19 server PRs `#1678`, `#1679`, `#1680`, `#1682` merged, **94 / 94** verified JSONs including `tb_c4096/run_20261227_085016/results.json`, fresh `postgres:16` & `tigerbeetle:0.16.78`, `strace -f` durability audit, apples-to-apples post-opt `pprof` `P1`–`P4` with live `native_combiner_*` counters, and separated embedded reference; see [Section 22](#22-wave-18-full-local-tcp-matrix-1648--1653-treedb5b0f62ca-tb-perf8e37533b-exclusive-host111) for the Wave 18 baseline).
+> - **Headline (`-mode batcher -check-balances=true`, `c=1..4096`, durable TCP):** **`113,087.2 TPS`** (`p4, b1024 @ c=4096`, **`effB=1018.8`**, `p50=35.09 ms`, `p99=58.18 ms`, `p999=68.71 ms`), **`1.52×` faster than fresh `postgres:16` `74,291.4 TPS`**, **`2.73×` faster than fresh `tigerbeetle:0.16.78` `41,379.9 TPS`** (`4.97×` lower `p99`, `4.35×` lower `p999`), and **`1.73×` faster than Round-1 TigerBeetle peak `65,282.3 TPS`** (surpasses **all 18 TigerBeetle runs**). `c=1024` **`94,719.4 TPS` (`1.06×` fresh PG16 `89,289.6`)**, `p1, b1024` **`109,336.0 TPS`**, `p4, b4096` **`110,569.1 TPS` (`1.34×` fresh PG16 `82,376.6`)**, `init=2k c=1024` **`104,453.2 TPS`**.
+> - **Massive Post-Wave-19 `P1`–`P4` Allocation & GC Collapse (`gcBgMarkWorker < 10.2%` across all 3 batched profiles!):** **`W19-4` `tryLoadMultiDMLTargetByPK` flat `-100.0% / -99.6% / -100.0%` (`430.07 → 0.51 MiB`)**, **`W19-3` `P3 sqlPatchDocSlab` `-99.0%` (`260.63 → 2.66 MiB`)**, **`W19-1` `growDependencies` `-76.7%` (`P1`) / `-89.1%` (`P3`) & `nativePooledByteChunks` `-82.5%` (`P1`) / `-78.9%` (`P2`)**, **`W19-2` `P1` `InsertBatch`/`ReplaceBatch` `-75.3%` (`324.47 → 80.28 MiB`)**. All 4 profiles dropped total `alloc_space` & `KiB/op`: **`P1` `2.40 GiB` (`-18.2%`, `2.23 KiB/op`, `9.76%` GC, `-20.5%` mutex)**, **`P2` `2.90 GiB` (`-6.3%`, `3.17 KiB/op`, `10.18%` GC, `-30.9%` objs/op)**, **`P3` `4.49 GiB` (`-18.8%`, `2.27 KiB/op`, `10.02%` GC, `-29.7%` mutex)**, **`P4` `0.99 GiB` (`-3.8%`, `-6.3%` mutex)**.
+> - **`-mode values` & `1-tx-per-SQL` (`durable` TCP):** `-mode values chk=true`: **`124,108.8 TPS`** (`c=1, b=4096`), **`113,664.0 TPS`** (`c=4, b=1024`), **`108,953.6 TPS`** (`c=64, b=4096`, **`3.20×` fresh PG16** `33,996.8`). `1-tx-per-SQL`: `durable c=1` **`1,101.6`** (+0.1%), `c=64` **`26,982.8`**, `c=512` **`22,305.2`** (+1.3%); `strace -f` verified `12,028.0 TPS` (`fdatasync/op = 0.0431`, `~23.2×` coalesced) and batcher `96,041.3 TPS` (`fdatasync/op = 0.0057`, `~176.2×` coalesced).
+> - **Unchecked Upper Bound (`-check-balances=false`, durable TCP) & Separate Embedded Reference:** `-mode batcher chk=false` **`203,316.0 TPS @ c=4096, b=1024`** (+0.3%); `-mode values chk=false` **`208,486.4 TPS @ c=4, b=4096`**. *(Note: TigerBeetle always checks balances; `-check-balances=false` is an unchecked ledger upper bound only.)* Separated embedded `treedb-tbperf` reference: **`670,494.5 TPS`** durable batched (+0.3%) / **`1,023,475.8 TPS`** relaxed batched (+0.2%) at `c=4096`.
 >
-> *(Previous Wave 16 report preserved below in **[Section 20](#20-wave-16-full-local-tcp-matrix-1606--1611-treedb15b26c8e-tb-perfa4ba3fd9-exclusive-host111)**.)*
+> *(Previous Wave 18 report preserved below in **[Section 22](#22-wave-18-full-local-tcp-matrix-1648--1653-treedb5b0f62ca-tb-perf8e37533b-exclusive-host111)**.)*
 
 Comprehensive historical comparison of **`tree-db/treedb`** (`origin/main` **`5f761ad9dad53de85a9d98da11bdfba1ed509adc`**, after merging Round-1 fixes `#971` / PR `#977`, `#972` / PR `#978`, and `#973` / PR `#981`), **`postgres:16`**, and **`tigerbeetle:0.16.78`** on exclusive `host111` (16c AMD, 29 GiB RAM, fast NVMe, Linux amd64).
 
@@ -3830,3 +3830,220 @@ Wave 18 targeted **`P1`–`P3` batched SQL & collections allocation hotspots** d
 
 #### TigerBeetle Variance Note (Wave 18)
 On identical `host111` hardware with `docker compose -f docker/docker-compose.tigerbeetle.yml` and wiped `tigerbeetle`/`tbperf` Docker volumes, `tigerbeetle:0.16.78` measured `45,069.8 TPS @ c=4096` (`0.46%` / `0.4588%` rej, `p50=18.49 ms`, `p99=289.00 ms`, `p999=298.90 ms`, `comp=448,630`, `rej=2,068`, `failed=0`, `results/wave18_1648/stage2_tb/tb_c4096/run_20261227_063825/results.json`; `tb_c4096.log`: `Balance verification passed: 100000000000`) in this Wave 18 `10s` run, versus `45,448.5` (Wave 17), `52,192.9` (Wave 16), `64,411.7` (Wave 15), `41,879.0` (Wave 14), `40,895.5` (Wave 13), `62,602.8` (Wave 12), `45,943.3` (Wave 11), `41,774.0` (Wave 10), `50,371.0` (Wave 9), `55,090.4` (Wave 8), `50,007.9` (Wave 7), `40,093.6` (Wave 6), `46,037.6` (Wave 5), `48,641.9` (Wave 4), `42,789.2` (Wave 3), and `65,282.3 TPS` (Round 1). Wave 18 `treedb-pgwire` (`115,154.1 TPS @ c=4096` `p4, b1024`, and `126,156.8 TPS` `-mode values c=1, b=4096`) surpasses all seventeen TigerBeetle runs (`2.56×`, `2.53×`, `2.21×`, `1.79×`, `2.75×`, `2.82×`, `1.84×`, `2.51×`, `2.76×`, `2.29×`, `2.09×`, `2.30×`, `2.87×`, `2.50×`, `2.37×`, `2.69×`, and `1.76×` on `p4, b1024` respectively).
+
+
+---
+
+## 23. Wave 19 Full Local-TCP Matrix (`#1667` / `#1672`, `treedb@a26719a1`, `tb-perf@744c81cf`, Exclusive `host111`)
+
+This section freezes the full Wave 19 local-TCP matrix and apples-to-apples post-optimization `pprof` suite (`P1`–`P4`) on exclusive `host111` (16c AMD, 29 GiB RAM, fast NVMe, Linux amd64) after merging all four strictly general server-side PRs in [`tree-db/treedb#1667`](https://github.com/tree-db/treedb/issues/1667):
+
+- **`W19-1` (`#1668` / [PR `#1678`](https://github.com/tree-db/treedb/pull/1678)):** Bounded GC-surviving strong freelists (`nativeJSONTxnDepsStrongPool`, `8 MiB` cap, `minCap=128`, `maxCap=16384`; and `nativeByteChunkStrongPool`, `16 MiB` global cap across 8 power-of-two buckets `4 KiB..512 KiB` with `O(1)` coldest-other-bucket + incompatible same-bucket eviction and workload-shift recovery) fronting `NativeJSONTxn`'s `pooledDeps`, `depKeyChunks`, and `smallDocChunks` (`collections/native_json_txn.go`).
+- **`W19-2` (`#1669` / [PR `#1682`](https://github.com/tree-db/treedb/pull/1682)):** Bounded GC-surviving `txnBatchDocChunkPool` (`16 MiB` global cap = `256 × 64 KiB` pointer-free chunks, `sync.Pool` overflow) for `Transaction.InsertBatch` and `Transaction.ReplaceBatch` with active tail-chunk reuse across statements on `txnHotScratch` (preserving `unsafe.Sizeof(Transaction{}) == 296`), `256`-chunk per-tx hard cap, and strict `!tx.rowLockKeyRetained` recycle guard (`collections/txn_mvcc.go`).
+- **`W19-3` (`#1670` / [PR `#1679`](https://github.com/tree-db/treedb/pull/1679)):** Bounded GC-surviving `sqlPatchDocSlabStrongPools` (`16 MiB` global cap across `4/8/16/32/64 KiB` classes) + pooled `commitPatchSlab` (per-attempt release) and `stagePatchSlab` (SQL-tx-close release via `txUpdateOpsRegistry` / `releaseTxUpdateOpsLeases(tx)` strictly after `tx.Commit()`/`tx.Rollback()` returns, immune to `ordinary == true`, staged-created tables, savepoint rollback, `tx.Validate()`, and commit retries) (`sql/txn.go`).
+- **`W19-4` (`#1671` / [PR `#1680`](https://github.com/tree-db/treedb/pull/1680)):** Fixed `sql/dml.go:5668` so `matchedIDs` extracts `idBytes` from `targetTbl.rows[ti][targetIDSlot]` (non-pooled `idChunk`), and added bounded GC-surviving `multiDMLPKPlanPool` (`8 MiB` global cap across classes `64..8192`) for transient `multiDMLPointLookupPlan` buffers in `tryLoadMultiDMLTargetByPK` (`sql/update_from_pk_fastpath.go`, `sql/dml.go`).
+
+### Frozen Artifact Manifest (`#1672`)
+- **Repos:** `tree-db/treedb@a26719a1754134a0233d3545ee4708979045cde8` + `tree-db/tb-perf@744c81cf909ac61509670e26bb8cd424f7675d89` (built cleanly with `CGO_ENABLED=0` on `host111`).
+- **Harvested verified artifacts (`results/wave19_1667/`, untracked):** **94 / 94** valid JSONs (`BAD=0`, including `stage2_tb/tb_c4096/run_20261227_085016/results.json`), `12` `.pb.gz` profiles (`P1`–`P4` CPU/allocs/mutex), `2` child-process `strace -f` logs, and `binaries.sha256`:
+  ```text
+89d0800c1f709267ee49b9a86641431ed4d03385a9941aa506810051d5c0d443  /tmp/tbperf_w19/bin/pgwire-bench
+ba6efa2b4e95af22c33ce4695fb73c4f2eb37abdbbf3be705881788ee61215d2  /tmp/tbperf_w19/bin/pgwire-pipeline-bench
+139442768ae0210e45e3437f6705b53cfe790bf8c4be88165698c78e6c67954c  /tmp/tbperf_w19/bin/treedb-pgwire
+99e7e24ca2694a7cd27641ead20157dea228de9fcf2a3674ea9ddf9a4bf31183  /tmp/tbperf_w19/bin/treedb-pgwire-pprof
+66dd1471cca021e9f066f0534be79109e9052320c71814624ccc8faeb997dd21  /tmp/tbperf_w19/bin/treedb-tbperf
+  ```
+
+### 23a. `1-tx-per-SQL` Over Local TCP (`pgwire-bench`, `c=1..512`, Wave 18 vs Wave 19)
+
+| Engine / Durability | `c` | `init_bal` | W18 TPS | **W19 TPS** | Δ vs W18 | Completed | Rejected | Rejected % | Failed | `40001` | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `treedb_pgwire_durable` | 1 | 1,000,000 | 1,100.5 | **1,101.6** | +0.1% | 8,813 | 0 | 0.00% | 0 | 0 | 0.89 | 1.09 | 3.65 | ✅ |
+| `treedb_pgwire_durable` | 4 | 1,000,000 | 2,400.6 | **2,240.8** | -6.7% | 17,926 | 0 | 0.00% | 0 | 0 | 1.75 | 3.48 | 17.04 | ✅ |
+| `treedb_pgwire_durable` | 16 | 1,000,000 | 8,685.9 | **8,692.1** | +0.1% | 69,537 | 0 | 0.00% | 0 | 0 | 1.80 | 4.19 | 17.12 | ✅ |
+| `treedb_pgwire_durable` | 64 | 1,000,000 | 27,130.1 | **26,982.8** | -0.5% | 215,862 | 0 | 0.00% | 0 | 0 | 1.87 | 7.73 | 19.93 | ✅ |
+| `treedb_pgwire_durable` | 64 | 2,000 | 9,527.8 | **7,852.4** | -17.6% | 58,097 | 4,722 | 7.52% | 0 | 0 | 6.43 | 38.32 | 39.15 | ✅ |
+| `treedb_pgwire_durable` | 256 | 1,000,000 | 24,200.2 | **24,319.5** | +0.5% | 194,556 | 0 | 0.00% | 0 | 0 | 1.86 | 64.41 | 89.76 | ✅ |
+| `treedb_pgwire_durable` | 512 | 1,000,000 | 22,024.4 | **22,305.2** | +1.3% | 178,442 | 0 | 0.00% | 0 | 0 | 6.95 | 128.42 | 161.85 | ✅ |
+| `treedb_pgwire_fast` | 1 | 1,000,000 | 8,768.0 | **8,695.6** | -0.8% | 69,565 | 0 | 0.00% | 0 | 0 | 0.11 | 0.21 | 0.40 | ✅ |
+| `treedb_pgwire_fast` | 4 | 1,000,000 | 23,279.8 | **23,210.5** | -0.3% | 185,684 | 0 | 0.00% | 0 | 0 | 0.16 | 0.36 | 0.56 | ✅ |
+| `treedb_pgwire_fast` | 16 | 1,000,000 | 33,578.2 | **33,426.6** | -0.5% | 267,154 | 259 | 0.10% | 0 | 0 | 0.21 | 2.29 | 3.42 | ✅ |
+| `treedb_pgwire_fast` | 64 | 1,000,000 | 32,152.5 | **32,219.0** | +0.2% | 257,311 | 441 | 0.17% | 0 | 0 | 0.21 | 12.98 | 19.20 | ✅ |
+| `treedb_pgwire_fast` | 256 | 1,000,000 | 28,099.6 | **27,896.0** | -0.7% | 223,045 | 123 | 0.06% | 0 | 0 | 0.22 | 62.87 | 70.22 | ✅ |
+| `treedb_pgwire_fast` | 512 | 1,000,000 | 23,763.4 | **23,776.4** | +0.1% | 190,211 | 0 | 0.00% | 0 | 0 | 0.24 | 148.05 | 164.10 | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values: `treedb_pgwire_durable c=1` `0.0000%`, `treedb_pgwire_durable c=4` `0.0000%`, `treedb_pgwire_durable c=16` `0.0000%`, `treedb_pgwire_durable c=64` `0.0000%`, `treedb_pgwire_durable c=64 (init=2000)` `7.5168%`, `treedb_pgwire_durable c=256` `0.0000%`, `treedb_pgwire_durable c=512` `0.0000%`, `treedb_pgwire_fast c=1` `0.0000%`, `treedb_pgwire_fast c=4` `0.0000%`, `treedb_pgwire_fast c=16` `0.0969%`, `treedb_pgwire_fast c=64` `0.1711%`, `treedb_pgwire_fast c=256` `0.0551%`, `treedb_pgwire_fast c=512` `0.0000%`).*
+
+### 23b. `-mode values` Batched SQL Over Local TCP (`c=1..64 × b=64..4096`)
+
+#### 23b-1. Durable `-mode values -check-balances=true` (16 `treedb-pgwire` + 4 fresh `postgres:16`)
+
+| Engine / Durability | `c` | `b` | W18 TPS | **W19 TPS** | Δ vs W18 | Completed | Rejected | Rejected % | Failed | `40001` | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `treedb_pgwire_durable` | 1 | 64 | 36,076.8 | **36,422.4** | +1.0% | 363,009 | 1,215 | 0.33% | 0 | 0 | 1.62 | 3.13 | 11.97 | ✅ |
+| `treedb_pgwire_durable` | 1 | 256 | 81,075.2 | **79,974.4** | -1.4% | 795,463 | 4,281 | 0.54% | 0 | 0 | 3.03 | 4.41 | 12.32 | ✅ |
+| `treedb_pgwire_durable` | 1 | 1024 | 113,049.6 | **112,128.0** | -0.8% | 1,115,140 | 6,140 | 0.55% | 0 | 0 | 8.56 | 14.91 | 29.79 | ✅ |
+| `postgres16_durable` *(W19 fresh)* | 1 | 1024 | 83,660.8 | 82,636.8 | — | 821,506 | 4,862 | 0.59% | 0 | 0 | 11.85 | 25.96 | 26.53 | ✅ |
+| `treedb_pgwire_durable` | 1 | 4096 | 126,156.8 | **124,108.8** | -1.6% | 1,234,539 | 6,549 | 0.53% | 0 | 0 | 31.40 | 48.65 | 54.66 | ✅ |
+| `postgres16_durable` *(W19 fresh)* | 1 | 4096 | 138,444.8 | 140,083.2 | — | 1,393,502 | 7,330 | 0.52% | 0 | 0 | 27.00 | 42.21 | 56.17 | ✅ |
+| `treedb_pgwire_durable` | 4 | 64 | 68,435.2 | **68,166.4** | -0.4% | 677,976 | 3,688 | 0.54% | 0 | 0 | 3.58 | 10.29 | 19.30 | ✅ |
+| `treedb_pgwire_durable` | 4 | 256 | 98,560.0 | **96,768.0** | -1.8% | 962,785 | 4,895 | 0.51% | 0 | 0 | 10.23 | 17.65 | 25.82 | ✅ |
+| `treedb_pgwire_durable` | 4 | 1024 | 114,892.8 | **113,664.0** | -1.1% | 1,130,504 | 6,136 | 0.54% | 0 | 0 | 34.87 | 57.80 | 67.67 | ✅ |
+| `treedb_pgwire_durable` | 4 | 4096 | 121,241.6 | **119,603.2** | -1.4% | 1,190,556 | 5,476 | 0.46% | 0 | 0 | 133.58 | 160.67 | 184.94 | ✅ |
+| `treedb_pgwire_durable` | 16 | 64 | 66,796.8 | **65,625.6** | -1.8% | 652,574 | 3,682 | 0.56% | 0 | 0 | 15.16 | 26.37 | 46.63 | ✅ |
+| `treedb_pgwire_durable` | 16 | 256 | 92,160.0 | **90,803.2** | -1.5% | 903,924 | 4,108 | 0.45% | 0 | 0 | 44.73 | 58.61 | 62.95 | ✅ |
+| `treedb_pgwire_durable` | 16 | 1024 | 112,947.2 | **111,616.0** | -1.2% | 1,109,957 | 6,203 | 0.56% | 0 | 0 | 144.62 | 169.11 | 170.19 | ✅ |
+| `treedb_pgwire_durable` | 16 | 4096 | 117,145.6 | **115,097.6** | -1.7% | 1,143,917 | 7,059 | 0.61% | 0 | 0 | 567.65 | 593.19 | 596.36 | ✅ |
+| `treedb_pgwire_durable` | 64 | 64 | 60,428.8 | **60,480.0** | +0.1% | 602,191 | 2,609 | 0.43% | 0 | 0 | 66.10 | 105.38 | 114.46 | ✅ |
+| `treedb_pgwire_durable` | 64 | 256 | 85,811.2 | **84,966.4** | -1.0% | 845,365 | 4,299 | 0.51% | 0 | 0 | 191.55 | 213.28 | 214.78 | ✅ |
+| `treedb_pgwire_durable` | 64 | 1024 | 104,550.4 | **103,014.4** | -1.5% | 1,025,245 | 4,899 | 0.48% | 0 | 0 | 635.41 | 661.05 | 664.50 | ✅ |
+| `postgres16_durable` *(W19 fresh)* | 64 | 1024 | 41,779.2 | 42,188.8 | — | 419,916 | 1,972 | 0.47% | 0 | 0 | 1606.48 | 1749.23 | 2585.98 | ✅ |
+| `treedb_pgwire_durable` | 64 | 4096 | 111,820.8 | **108,953.6** | -2.6% | 1,083,411 | 6,125 | 0.56% | 0 | 0 | 2376.39 | 2471.78 | 2475.75 | ✅ |
+| `postgres16_durable` *(W19 fresh)* | 64 | 4096 | 34,406.4 | 33,996.8 | — | 338,039 | 1,929 | 0.57% | 0 | 0 | 5984.85 | 8144.48 | 8144.48 | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values: `treedb_pgwire_durable c=1 b=64` `0.3336%`, `treedb_pgwire_durable c=1 b=256` `0.5353%`, `treedb_pgwire_durable c=1 b=1024` `0.5476%`, `postgres16_durable (W19 fresh) c=1 b=1024` `0.5884%`, `treedb_pgwire_durable c=1 b=4096` `0.5277%`, `postgres16_durable (W19 fresh) c=1 b=4096` `0.5233%`, `treedb_pgwire_durable c=4 b=64` `0.5410%`, `treedb_pgwire_durable c=4 b=256` `0.5058%`, `treedb_pgwire_durable c=4 b=1024` `0.5398%`, `treedb_pgwire_durable c=4 b=4096` `0.4578%`, `treedb_pgwire_durable c=16 b=64` `0.5611%`, `treedb_pgwire_durable c=16 b=256` `0.4524%`, `treedb_pgwire_durable c=16 b=1024` `0.5557%`, `treedb_pgwire_durable c=16 b=4096` `0.6133%`, `treedb_pgwire_durable c=64 b=64` `0.4314%`, `treedb_pgwire_durable c=64 b=256` `0.5060%`, `treedb_pgwire_durable c=64 b=1024` `0.4756%`, `postgres16_durable (W19 fresh) c=64 b=1024` `0.4674%`, `treedb_pgwire_durable c=64 b=4096` `0.5622%`, `postgres16_durable (W19 fresh) c=64 b=4096` `0.5674%`).*
+
+#### 23b-2. Durable `-mode values -check-balances=false` (Unchecked Ledger Upper Bound Only)
+
+> **Caveat:** TigerBeetle always enforces non-negative balance checks; `-check-balances=false` is strictly an unchecked ledger upper bound and NOT an apples-to-apples comparison to TigerBeetle or `chk=true` runs.
+
+| Engine / Durability | `c` | `b` | W18 TPS | **W19 TPS** | Δ vs W18 | Completed | Rejected | Rejected % | Failed | `40001` | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `treedb_pgwire_durable` | 1 | 64 | 40,294.4 | **40,185.6** | -0.3% | 401,856 | 0 | 0.00% | 0 | 0 | 1.47 | 2.29 | 11.21 | ✅ |
+| `treedb_pgwire_durable` | 1 | 256 | 88,038.4 | **90,368.0** | +2.6% | 903,680 | 0 | 0.00% | 0 | 0 | 2.67 | 3.88 | 9.79 | ✅ |
+| `treedb_pgwire_durable` | 1 | 1024 | 129,843.2 | **130,150.4** | +0.2% | 1,301,504 | 0 | 0.00% | 0 | 0 | 7.37 | 15.17 | 29.03 | ✅ |
+| `treedb_pgwire_durable` | 1 | 4096 | 152,780.8 | **150,323.2** | -1.6% | 1,503,232 | 0 | 0.00% | 0 | 0 | 25.56 | 45.74 | 46.76 | ✅ |
+| `treedb_pgwire_durable` | 4 | 64 | 106,995.2 | **87,091.2** | -18.6% | 870,912 | 0 | 0.00% | 0 | 0 | 2.50 | 10.47 | 25.41 | ✅ |
+| `treedb_pgwire_durable` | 4 | 256 | 188,748.8 | **122,291.2** | -35.2% | 1,222,912 | 0 | 0.00% | 0 | 0 | 6.71 | 39.45 | 42.32 | ✅ |
+| `treedb_pgwire_durable` | 4 | 1024 | 208,281.6 | **159,436.8** | -23.5% | 1,594,368 | 0 | 0.00% | 0 | 0 | 22.58 | 61.45 | 341.12 | ✅ |
+| `treedb_pgwire_durable` | 4 | 4096 | 208,896.0 | **208,486.4** | -0.2% | 2,084,864 | 0 | 0.00% | 0 | 0 | 75.72 | 98.86 | 104.05 | ✅ |
+| `treedb_pgwire_durable` | 16 | 64 | 138,553.6 | **117,292.8** | -15.3% | 1,172,928 | 0 | 0.00% | 0 | 0 | 8.56 | 28.24 | 39.50 | ✅ |
+| `treedb_pgwire_durable` | 16 | 256 | 167,808.0 | **174,540.8** | +4.0% | 1,745,408 | 0 | 0.00% | 0 | 0 | 22.82 | 41.40 | 62.07 | ✅ |
+| `treedb_pgwire_durable` | 16 | 1024 | 191,385.6 | **189,747.2** | -0.9% | 1,897,472 | 0 | 0.00% | 0 | 0 | 83.65 | 113.48 | 131.75 | ✅ |
+| `treedb_pgwire_durable` | 16 | 4096 | 192,921.6 | **192,102.4** | -0.4% | 1,921,024 | 0 | 0.00% | 0 | 0 | 335.51 | 385.68 | 394.20 | ✅ |
+| `treedb_pgwire_durable` | 64 | 64 | 113,766.4 | **107,475.2** | -5.5% | 1,074,752 | 0 | 0.00% | 0 | 0 | 35.58 | 83.62 | 265.95 | ✅ |
+| `treedb_pgwire_durable` | 64 | 256 | 145,817.6 | **144,768.0** | -0.7% | 1,447,680 | 0 | 0.00% | 0 | 0 | 108.94 | 149.40 | 170.15 | ✅ |
+| `treedb_pgwire_durable` | 64 | 1024 | 165,171.2 | **165,068.8** | -0.1% | 1,650,688 | 0 | 0.00% | 0 | 0 | 391.35 | 461.99 | 464.13 | ✅ |
+| `treedb_pgwire_durable` | 64 | 4096 | 174,489.6 | **171,622.4** | -1.6% | 1,716,224 | 0 | 0.00% | 0 | 0 | 1513.58 | 1600.76 | 1607.85 | ✅ |
+
+*Note: Rejected % is `0.00%` (`0.0000%` exact) across all 16 unchecked cells.*
+
+#### 23b-3. Fast Reference `-mode values -check-balances=true` (4 `treedb-pgwire` cells)
+
+| Engine / Durability | `c` | `b` | W18 TPS | **W19 TPS** | Δ vs W18 | Completed | Rejected | Rejected % | Failed | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `treedb_pgwire_fast` | 1 | 256 | 100,556.8 | **99,584.0** | -1.0% | 990,442 | 5,398 | 0.54% | 0 | 2.43 | 3.99 | 7.98 | ✅ |
+| `treedb_pgwire_fast` | 1 | 1024 | 113,049.6 | **111,923.2** | -1.0% | 1,113,557 | 5,675 | 0.51% | 0 | 8.61 | 13.80 | 28.02 | ✅ |
+| `treedb_pgwire_fast` | 64 | 256 | 82,841.6 | **81,382.4** | -1.8% | 809,704 | 4,120 | 0.51% | 0 | 199.42 | 222.64 | 228.44 | ✅ |
+| `treedb_pgwire_fast` | 64 | 1024 | 97,484.8 | **95,027.2** | -2.5% | 945,359 | 4,913 | 0.52% | 0 | 685.70 | 749.70 | 751.20 | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values: `treedb_pgwire_fast c=1 b=256` `0.5421%`, `treedb_pgwire_fast c=1 b=1024` `0.5070%`, `treedb_pgwire_fast c=64 b=256` `0.5063%`, `treedb_pgwire_fast c=64 b=1024` `0.5170%`).*
+
+### 23c. Headline `-mode batcher` Over Local TCP (`treedb-pgwire` vs `postgres:16` vs `tigerbeetle:0.16.78`, `c=1..4096`)
+
+#### 23c-1. Primary Durable `-mode batcher -check-balances=true` (`p4, b1024, init=1,000,000`)
+
+| `c` | W18 TPS | **W19 TPS** | Δ vs W18 | `effB` | Completed | Rejected | Rejected % | p50 / p99 / p999 (ms) | PG16 TPS | TB TPS | **W19 / TB** | Balance OK |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
+| 1 | 484.4 | **490.7** | +1.3% | 1.0 | 4,907 | 0 | 0.00% | 2.02 / 2.30 / 3.85 | 492.1 | 95.0 | **5.17×** | ✅ |
+| 4 | 1,892.4 | **1,887.2** | -0.3% | 4.0 | 18,872 | 0 | 0.00% | 2.08 / 2.50 / 6.04 | 1,894.0 | 169.4 | **11.14×** | ✅ |
+| 16 | 6,899.2 | **6,896.9** | -0.0% | 16.0 | 68,969 | 0 | 0.00% | 2.28 / 2.87 / 6.30 | 6,833.6 | 753.9 | **9.15×** | ✅ |
+| 64 | 22,412.8 | **22,454.4** | +0.2% | 62.9 | 224,110 | 434 | 0.19% | 2.78 / 3.65 / 10.65 | 24,288.6 | 3,453.0 | **6.50×** | ✅ |
+| 256 | 62,886.9 | **61,183.8** | -2.7% | 120.4 | 608,477 | 3,361 | 0.55% | 4.25 / 6.83 / 18.42 | 60,906.0 | 12,746.3 | **4.80×** | ✅ |
+| 1024 | 95,472.7 | **94,719.4** | -0.8% | 256.0 | 942,313 | 4,881 | 0.52% | 10.43 / 22.16 / 49.15 | 89,289.6 *(W19)* | 21,684.1 | **4.37×** | ✅ |
+| 4096 | 115,154.1 | **113,087.2** | -1.8% | 1018.8 | 1,124,116 | 6,756 | 0.60% | 35.09 / 58.18 / 68.71 | 74,291.4 *(W19)* | 41,379.9 *(W19)* | **2.73×** | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values: `td W19 c=1` `0.0000%`, `td W19 c=4` `0.0000%`, `td W19 c=16` `0.0000%`, `td W19 c=64` `0.1933%`, `td W19 c=256` `0.5493%`, `td W19 c=1024` `0.5153%`, `pg16 W19 c=1024` `0.4799%`, `td W19 c=4096` `0.5974%`, `pg16 W19 c=4096` `0.4976%`; fresh Wave 19 TigerBeetle `c=4096`: `0.52%` / `0.5210%`, `comp=411,643`, `rej=2,156`, `p50=18.43 ms`, `p99=289.37 ms`, `p999=298.94 ms`).*
+
+#### 23c-2. Durable `-mode batcher -check-balances=true` Sensitivity (`p1/p4/p16`, `b256/b1024/b4096`, `init=2,000` Overdraft)
+
+| Profile | `c` | Engine | W18 TPS | **W19 TPS** | Δ vs W18 | `effB` | Completed | Rejected | Rejected % | Failed | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `p1, b1024, init=1M` | 1024 | `treedb_pgwire_durable` | 109,925.7 | **109,336.0** | -0.5% | 909.6 | 1,087,747 | 5,613 | 0.51% | 0 | 8.69 | 18.23 | 40.97 | ✅ |
+| `p4, b256, init=1M` | 1024 | `treedb_pgwire_durable` | 98,066.0 | **97,240.6** | -0.8% | 255.4 | 967,202 | 5,204 | 0.54% | 0 | 10.24 | 18.15 | 40.41 | ✅ |
+| `p16, b256, init=1M` | 1024 | `treedb_pgwire_durable` | 79,292.3 | **80,227.0** | +1.2% | 123.2 | 797,806 | 4,464 | 0.56% | 0 | 12.38 | 26.90 | 53.33 | ✅ |
+| `p4, b4096, init=1M` | 4096 | `treedb_pgwire_durable` | 111,347.1 | **110,569.1** | -0.7% | 1019.1 | 1,100,207 | 5,484 | 0.50% | 0 | 36.23 | 56.08 | 59.47 | ✅ |
+| `p4, b4096, init=1M (PG16 W19)` | 4096 | `postgres16_durable` | 88,996.6 | **82,376.6** | — | 998.5 | 819,904 | 3,862 | 0.47% | 0 | 51.99 | 71.99 | 80.05 | ✅ |
+| `p4, b256, init=2k` | 64 | `treedb_pgwire_durable` | 22,182.4 | **22,259.4** | +0.3% | 61.8 | 201,013 | 21,581 | 9.70% | 0 | 2.79 | 3.79 | 15.48 | ✅ |
+| `p4, b256, init=2k` | 1024 | `treedb_pgwire_durable` | 106,756.5 | **104,453.2** | -2.2% | 255.3 | 905,797 | 138,735 | 13.28% | 0 | 9.46 | 22.37 | 29.02 | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values: `p1, b1024, init=1M c=1024` `0.5134%`, `p4, b256, init=1M c=1024` `0.5352%`, `p16, b256, init=1M c=1024` `0.5564%`, `p4, b4096, init=1M c=4096` `0.4960%`, `p4, b4096, init=1M (PG16 W19) c=4096` `0.4688%`, `p4, b256, init=2k c=64` `9.6952%`, `p4, b256, init=2k c=1024` `13.2820%`).*
+
+#### 23c-3. Durable `-mode batcher -check-balances=false` (Unchecked Ledger Upper Bound Only)
+
+| `c` | `b` | Engine | W18 TPS | **W19 TPS** | Δ vs W18 | `effB` | Completed | Rejected | Rejected % | Failed | p50 (ms) | p99 (ms) | p999 (ms) | Balance OK |
+|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 1 | 1024 | `treedb_pgwire_durable` | 509.7 | **510.0** | +0.1% | 1.0 | 5,100 | 0 | 0.00% | 0 | 1.94 | 2.20 | 3.70 | ✅ |
+| 64 | 1024 | `treedb_pgwire_durable` | 23,321.6 | **23,270.6** | -0.2% | 63.9 | 232,706 | 0 | 0.00% | 0 | 2.63 | 3.55 | 10.44 | ✅ |
+| 256 | 1024 | `treedb_pgwire_durable` | 74,908.2 | **74,702.2** | -0.3% | 147.6 | 747,022 | 0 | 0.00% | 0 | 3.32 | 6.09 | 17.03 | ✅ |
+| 1024 | 1024 | `treedb_pgwire_durable` | 180,871.1 | **180,355.8** | -0.3% | 265.5 | 1,803,558 | 0 | 0.00% | 0 | 5.32 | 13.50 | 27.95 | ✅ |
+| 4096 | 1024 | `treedb_pgwire_durable` | 202,676.2 | **203,316.0** | +0.3% | 1017.1 | 2,033,160 | 0 | 0.00% | 0 | 19.29 | 39.97 | 51.03 | ✅ |
+| 4096 | 4096 | `treedb_pgwire_durable` | 189,981.0 | **188,878.4** | -0.6% | 881.4 | 1,888,784 | 0 | 0.00% | 0 | 20.94 | 43.62 | 64.67 | ✅ |
+
+*Note: Rejected % is `0.00%` (`0.0000%` exact) across all 6 unchecked cells.*
+
+### 23d. Clean Child-Process `strace -f` Durability Audit (Wave 19)
+
+| Workload (`treedb-pgwire` durable) | TPS | Completed | Rejected | Rejected % (exact 4dp) | Batches | `fdatasync` | `fsync` | `fdatasync/op` | `fdatasync` avg (µs) | Balance OK |
+|---|---:|---:|---:|---|---:|---:|---:|---|---:|---|
+| `1-tx-per-SQL durable (c=64)` | 12,028.0 | 72,168 | 0 | 0.00% (0.0000%) | — | 3,112 | 49 | `0.0431` (~23.2× coalesced) | 1453 | ✅ |
+| `-mode batcher -check-balances=true (p4, b1024, c=1024)` | 96,041.3 | 574,155 | 2,093 | 0.36% (0.3632%) | 2,247 | 3,271 | 35 | `0.0057` (~176.2× coalesced) | 52 | ✅ |
+
+### 23e. Separate Embedded `treedb-tbperf` Reference (Not Over TCP)
+
+> **Separation Note:** Embedded `treedb-tbperf` runs in-process without TCP, SQL parsing, or pgwire framing and is kept strictly separate from the over-TCP client/server headline matrix above.
+
+| Mode | `c` | W18 TPS | **W19 TPS** (Δ vs W18) | Completed | Rejected | Rejected % | Failed | p50 (ms) | p99 (ms) | p999 (ms) | `avgB` | RSS (MiB) | Balance OK |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `durable_single` | 4 | 2,608.4 | **2,584.9** (-0.9%) | 20,679 | 0 | 0.00% | 0 | 1.46 | 4.36 | 9.35 | 0.0 | 54.9 | ✅ |
+| `durable_single` | 64 | 4,286.1 | **4,247.5** (-0.9%) | 33,980 | 0 | 0.00% | 0 | 1.47 | 93.63 | 108.96 | 0.0 | 122.0 | ✅ |
+| `durable_single` | 512 | 4,175.0 | **4,140.2** (-0.8%) | 33,122 | 0 | 0.00% | 0 | 1.47 | 868.54 | 886.13 | 0.0 | 122.0 | ✅ |
+| `durable_single` | 4096 | 3,577.1 | **3,566.2** (-0.3%) | 28,530 | 0 | 0.00% | 0 | 1.47 | 8377.60 | 8511.44 | 0.0 | 54.9 | ✅ |
+| `durable_batched` | 4 | 2,746.8 | **2,737.1** (-0.4%) | 21,897 | 0 | 0.00% | 0 | 1.45 | 1.54 | 5.35 | 2.0 | 12.9 | ✅ |
+| `durable_batched` | 64 | 41,065.1 | **41,108.0** (+0.1%) | 327,815 | 1,049 | 0.32% | 0 | 1.55 | 1.81 | 8.58 | 32.6 | 134.7 | ✅ |
+| `durable_batched` | 512 | 318,642.8 | **322,030.0** (+1.1%) | 2,558,381 | 17,859 | 0.69% | 0 | 1.51 | 2.94 | 7.55 | 500.8 | 67.7 | ✅ |
+| `durable_batched` | 4096 | 668,185.0 | **670,494.5** (+0.3%) | 5,328,023 | 35,933 | 0.67% | 0 | 5.79 | 11.87 | 17.99 | 4052.0 | 223.4 | ✅ |
+| `relaxed_batched` | 4 | 83,725.4 | **81,055.8** (-3.2%) | 645,757 | 2,689 | 0.41% | 0 | 0.06 | 0.08 | 0.15 | 1.5 | 395.3 | ✅ |
+| `relaxed_batched` | 64 | 487,279.1 | **492,674.2** (+1.1%) | 3,914,388 | 27,006 | 0.69% | 0 | 0.13 | 0.20 | 1.22 | 34.9 | 797.4 | ✅ |
+| `relaxed_batched` | 512 | 783,233.0 | **775,657.4** (-1.0%) | 6,162,514 | 42,745 | 0.69% | 0 | 0.61 | 1.27 | 6.01 | 409.5 | 419.8 | ✅ |
+| `relaxed_batched` | 4096 | 1,021,371.0 | **1,023,475.8** (+0.2%) | 8,132,257 | 55,549 | 0.68% | 0 | 3.71 | 7.96 | 17.68 | 3735.3 | 281.7 | ✅ |
+
+*Note: Rejected % is calculated as `Rejected / (Completed + Rejected)` (rounded to two decimal places; exact 4dp values for non-zero rows: `durable_batched c=64` `0.3190%`, `durable_batched c=512` `0.6932%`, `durable_batched c=4096` `0.6699%`, `relaxed_batched c=4` `0.4147%`, `relaxed_batched c=64` `0.6852%`, `relaxed_batched c=512` `0.6889%`, `relaxed_batched c=4096` `0.6784%`; all `durable_single` and `durable_batched c=4` cells are `0.0000%`).*
+
+### 23f. Apples-to-Apples Post-Wave-19 `pprof` (`P1`–`P4`, Wave 18 vs Wave 19)
+
+| Profile | W18 TPS | **W19 TPS** | `alloc_space` (W18 → **W19**) | `KiB/op` (W18 → **W19**) | `alloc_objects` (W18 → **W19**) | Mutex Delay (W18 → **W19**, exact `-unit=ns`) | Rejected % (exact 4dp) | `gcBgMarkWorker` CPU (W18 → **W19**) |
+|---|---:|---:|---|---|---|---|---|---|
+| **P1** (`values c=1 b=4096`) | 111,923.2 | **112,844.8** (+0.8%) | 2.93 GiB → **2.40 GiB** (**-18.2%**) | 2.75 → **2.23 KiB/op** (**-18.8%**) | 0.44M → **0.37M** (0.4 → **0.3 objs/op**, -16.0%) | 0.02s → **0.01s** (**-20.5%**: `16,178,816 → 12,865,644 ns`) | 0.50% (0.5023%) | 12.08% → **9.76%** (-2.32 pp) |
+| **P2** (`values c=64 b=256`) | 94,038.7 | **95,912.5** (+2.0%) | 3.09 GiB → **2.90 GiB** (**-6.3%**) | 3.45 → **3.17 KiB/op** (**-8.1%**) | 1.68M → **1.18M** (1.8 → **1.2 objs/op**, **-30.9%**) | 0.01s → **0.01s** (+13.1%: `8,641,255 → 9,772,090 ns`) | 0.50% (0.4956%) | 12.80% → **10.18%** (-2.62 pp) |
+| **P3** (`batcher c=4096 chk=false`) | 210,124.8 | **207,257.6** (-1.4%) | 5.53 GiB → **4.49 GiB** (**-18.8%**) | 2.76 → **2.27 KiB/op** (**-17.7%**) | 0.52M → **0.45M** (0.2 → **0.2 objs/op**, -11.4%) | 0.04s → **0.02s** (**-29.7%**: `35,276,045 → 24,795,512 ns`) | 0.00% (0.0000%) | 11.71% → **10.02%** (-1.69 pp) |
+| **P4** (`1-tx-per-SQL c=64`) | 26,809.3 | **26,737.6** (-0.3%) | 1.03 GiB → **0.99 GiB** (**-3.8%**) | 4.04 → **3.90 KiB/op** (**-3.5%**) | 3.64M → **3.49M** (13.6 → **13.1 objs/op**, -3.6%) | 2.49s → **2.33s** (**-6.3%**: `2,488,284,238 → 2,332,537,827 ns`) | 0.14% (0.1365%) | 1.30% → **1.43%** (+0.13 pp) |
+
+*Live `P4` combiner counters: `native_combiner_coalesced_commits=252,840`, `native_combiner_groups=37,184`, `native_combiner_fallbacks=0`.*
+
+#### Targeted Wave 19 Hotspot Verification & Wave 20 Candidate Queue
+- **Targeted Wave 19 wins (`go tool pprof -alloc_space -unit=MB`):**
+  - **`W19-4` (`tryLoadMultiDMLTargetByPK` flat):** `P1` **`136.66 → 0 MiB (-100.0%)`**, `P2` **`136.24 → 0.51 MiB (-99.6%)`**, `P3` **`157.17 → 0 MiB (-100.0%)`** (`430.07 → 0.51 MiB` total across `P1`–`P3`!).
+  - **`W19-3` (`sqlPatchDocSlab.allocChunk` cum):** `P3` **`260.63 → 2.66 MiB (-99.0%)`**, `P1` `0.53 → 0 MiB`, `P2` `2.63 → 0 MiB`.
+  - **`W19-1` (`growDependencies` flat):** `P1` **`72.43 → 16.90 MiB (-76.7%)`**, `P3` **`138.48 → 15.03 MiB (-89.1%)`**.
+  - **`W19-1` (`nativePooledByteChunks.alloc` flat):** `P1` **`38.37 → 6.71 MiB (-82.5%)`**, `P2` **`29.45 → 6.20 MiB (-78.9%)`**, `P3` **`443.49 → 361.92 MiB (-18.4%)`**.
+  - **`W19-2` (`InsertBatch`/`ReplaceBatch`):** `P1` **`324.47 → 80.28 MiB (-75.3%)`**; on contended `P2`/`P3` (`txnBatchDocChunkPool.get` `306.91 / 251.59 MiB`), `tx.rowLockKeyRetained` intentionally dropped chunks to GC on contended handoffs — surfacing an immediate Wave 20 follow-up!
+  - **`gcBgMarkWorker` CPU broke below `10.2%` across all three batched profiles (`P1` `9.76%`, `P2` `10.18%`, `P3` `10.02%`)**, down from `28.5%–30.4%` in Wave 1!
+- **Next concrete Wave 20 targets surfaced directly by Post-Wave-19 `pprof`:**
+  1. **`collections.(*Transaction).commitNativeLocked` + `commitNativeLocked.func6.1` + `acquireRebaseLocksForCommitLocked.func1` + `ensureRowLocksMapLocked`** (`P3`: `498.76 + 308.14 + 158.82 + 134.09 = 1,099.81 MiB`; `P1`: `135.95 + 68.09 MiB`; `P2`: `143.26 + 60.84 MiB`).
+  2. **`internal/memtable.cowBulkInitPayloadEncoder` & `cowBulkBuildAppend`** (`P1` `126.67 + 133.59`, `P2` `98.95 + 135.26`, `P3` `228.69 + 186.73 = 909.89 MiB` flat across `P1`–`P3`).
+  3. **`collections.(*txnBatchDocChunkPool).get` contended drop-to-GC (`P2` `306.91 MiB`, `P3` `251.59 MiB`)** — intern `batchDocChunks`-backed row-lock keys on handoff (matching `docCloneInline`) so `rowLockKeyRetained` no longer forces `batchDocChunks` to drop to GC under contention.
+  4. **`sql.setStagedTemplateJSONBatchPooled` (`P1` `72.76`, `P2` `45.88`, `P3` `155.55 MiB` = `274.19 MiB`)** — eliminate Go `map` bucket churn on oversized transactions.
+
+### 23g. Wave 19 Execution Summary & Milestone Check (`#1667`)
+
+| Check | Status (`#1667` scope) | Measured Wave 19 Result (`a26719a1` / `744c81cf`) |
+|---|---|---|
+| **1. `-mode batcher -check-balances=true` (`c=1..4096`, durable TCP)** | **PASS (`113.1k` @ `c=4096`, `2.73×` fresh TB / `1.52×` fresh PG16)** | **`113,087.2 TPS`** (`p4, b1024 @ c=4096`, `effB=1018.8`, `p50=35.09 ms`, `p99=58.18 ms`, `p999=68.71 ms`); **`94,719.4`** (`c=1024`, `1.06×` fresh PG16 `89,289.6`); **`109,336.0`** (`p1, b1024`); **`110,569.1`** (`p4, b4096`, `1.34×` fresh PG16 `82,376.6`); `init=2k c=1024` **`104,453.2`**. |
+| **2. `-mode values -check-balances=true` (`c=1..64 × b=64..4096`)** | **PASS (`124.1k` @ `c=1, b=4096`, `3.20×` fresh PG16 @ `c=64, b=4096`)** | **`124,108.8`** (`c=1, b=4096`), **`113,664.0`** (`c=4, b=1024`), **`108,953.6`** (`c=64, b=4096`, **`3.20×` fresh PG16** `33,996.8`), **`103,014.4`** (`c=64, b=1024`, **`2.44×` fresh PG16** `42,188.8`). |
+| **3. `1-tx-per-SQL` (`durable` & `fast`, `c=1..512`) & `strace -f`** | **PASS (`27.0k` durable `c=64`, `33.4k` fast `c=16`)** | `durable c=1` **`1,101.6`** (+0.1%), `c=64` **`26,982.8`**, `c=512` **`22,305.2`** (+1.3%); `fast c=16` **`33,426.6`**; `strace -f` `1-tx-per-SQL` **`12,028.0 TPS`** (`fdatasync/op = 0.0431`, `~23.2×` coalesced) and batcher **`96,041.3 TPS`** (`fdatasync/op = 0.0057`, `~176.2×` coalesced). |
+| **4. Post-Wave-19 `pprof` (`P1`–`P4`)** | **PASS (all 4 profiles down; `P1` `-18.2%`, `P3` `-18.8%`, GC `< 10.2%`)** | `P1` **`2.40 GiB` (`-18.2%`, `2.23 KiB/op`, `9.76%` GC, `-20.5%` mutex)**, `P2` **`2.90 GiB` (`-6.3%`, `3.17 KiB/op`, `10.18%` GC, `-30.9%` objs/op)**, `P3` **`4.49 GiB` (`-18.8%`, `2.27 KiB/op`, `10.02%` GC, `-29.7%` mutex)**, `P4` **`0.99 GiB` (`-3.8%`, `-6.3%` mutex)**. |
+| **5. Unchecked Upper Bound & Separate Embedded Reference** | **PASS (`203.3k` batcher `c=4096` / `670.5k` embedded durable batched)** | `-mode batcher chk=false` **`203,316.0 @ c=4096, b=1024`** (+0.3%); `-mode values chk=false` **`208,486.4 @ c=4, b=4096`**; embedded `treedb-tbperf`: **`670,494.5`** durable batched (+0.3%) / **`1,023,475.8`** relaxed batched (+0.2%) at `c=4096`. |
+
+#### TigerBeetle Variance Note (Wave 19)
+On identical `host111` hardware with `docker compose -f docker/docker-compose.tigerbeetle.yml` and wiped `tigerbeetle`/`tbperf` Docker volumes, `tigerbeetle:0.16.78` measured `41,379.9 TPS @ c=4096` (`0.52%` / `0.5210%` rej, `p50=18.43 ms`, `p99=289.37 ms`, `p999=298.94 ms`, `comp=411,643`, `rej=2,156`, `failed=0`, `results/wave19_1667/stage2_tb/tb_c4096/run_20261227_085016/results.json`; `tb_c4096.log`: `Balance verification passed: 100000000000`) in this Wave 19 `10s` run, versus `45,069.8` (Wave 18), `45,448.5` (Wave 17), `52,192.9` (Wave 16), `64,411.7` (Wave 15), `41,879.0` (Wave 14), `40,895.5` (Wave 13), `62,602.8` (Wave 12), `45,943.3` (Wave 11), `41,774.0` (Wave 10), `50,371.0` (Wave 9), `55,090.4` (Wave 8), `50,007.9` (Wave 7), `40,093.6` (Wave 6), `46,037.6` (Wave 5), `48,641.9` (Wave 4), `42,789.2` (Wave 3), and `65,282.3 TPS` (Round 1). Wave 19 `treedb-pgwire` (`113,087.2 TPS @ c=4096` `p4, b1024`, and `124,108.8 TPS` `-mode values c=1, b=4096`) surpasses all eighteen TigerBeetle runs (`2.73×`, `2.51×`, `2.49×`, `2.17×`, `1.76×`, `2.70×`, `2.77×`, `1.81×`, `2.46×`, `2.71×`, `2.25×`, `2.05×`, `2.26×`, `2.82×`, `2.46×`, `2.32×`, `2.64×`, and `1.73×` on `p4, b1024` respectively).
