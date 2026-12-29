@@ -5011,3 +5011,58 @@ Every cell verified `CollectionMeta` post-run: `row_template_v1_*` had `engine="
 | `doc_tv1_1tx_c64` | 31.3 | 53,110 ms | **`seekWithCursor.func1` `65.64%`**, `COWRoot.SeekGE` `63.55%`, `cmpbody` `26.62%` | 9,637.91 MiB | **`scanDocuments.func2` `9,321.22 MiB` cum (`96.71%`)**, `Transaction.Scan.func2` `4,639.59 MiB` cum (`48.14%`), `resolveMatchingIDsInTx` `4,390.61 MiB` cum (`45.56%`) |
 
 `ENGINE = document` tables carry `row_schema=false` and therefore bypass `RowSchema`-only fast paths (`tryExecuteDirectPKPointSelectInTx`, `tryLoadMultiDMLTargetByPK`, `deltaRebaseBaseEligible`, `uniquePKCol`). Extending ordered-PK point lookups and PK-targeted batch loading to `DocumentConstraints{OrderedPrimaryKeyIDs: true}` (plus fixing `rewriteCreateTableDefaultEngine` in `protocol/pgwire/server.go:4075`) is the highest-leverage follow-up if `ENGINE = document` OLTP performance is a goal.
+
+## 33. Post-PR-#1938 `ENGINE = document` vs `ENGINE = row` Re-Benchmark on Exclusive `host171` (`tree-db/treedb@1eec4467`)
+
+- **Date:** `2026-12-29`
+- **Host:** `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64), exclusive compute lease `clease_f979617f3f43fec2` (released after cleanup; `/tmp/tbperf_doc_after` removed).
+- **Pinned Sources:**
+  - `tree-db/treedb`: `1eec4467fe28f670fc6814de7ce4022ad895af80` (squash-merge of PR `#1938`, extending ordered-PK point lookups and PK-targeted multi-DML batch loading to `DocumentConstraints{OrderedPrimaryKeyIDs: true}`)
+  - `tree-db/tb-perf`: `b5a5c101032ae58d246cfbfba989648ee8c0ff09` (`fork/master`)
+- **Binary SHA-256 Digests (`results/doc_engine_after_1938/binaries.sha256`, untracked):**
+  - `treedb-pgwire`: `2a6e3537912456511c0377c5618303c09e943d0751b450a1164330eb289b3b32`
+  - `treedb-pgwire-pprof`: `e65e702c46ecef7e6adf421522759edd77f89e7a29eaf05780a36fc2a3e562fb`
+  - `pgwire-bench`: `f37034220aef24007e3618c1270f67bffb7d9f8fb49e7b8c26f7b8c1340aa0ae`
+  - `pgwire-pipeline-bench`: `63e8148f8114e8f8bdaca810da6afa523244f268d5cf97258123dd5fa4a4a827`
+
+### 33a. Full 20-Cell Matrix (`-durability durable -check-balances=true`, 100k Accounts, Zipf `1.0`, 3s Warmup + 10s Test)
+
+| Cell | TPS (Before → After `#1938`) | Speedup | `% of row` | Completed | Rejected | Rej % (4dp) | Fail / `40001` / Ambig | `bal_ok` | `p50 / p99 / p999` (ms) | `effB` | Disk (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `row_template_v1_1tx_c64` | 18,805.5 → 18,540.6 | 1.0× | 100.0% | 185,406 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.89 / 19.11 / 33.37 | — | 81.07 |
+| `doc_template_v1_1tx_c64` | 30.5 → 15,915.5 | **521.8×** | 85.8% | 159,155 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.95 / 23.83 / 38.06 | — | 16.34 |
+| `doc_json_1tx_c64` | 29.7 → **18,261.3** | **614.9×** | **98.5%** | 182,613 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.88 / 19.68 / 37.08 | — | 16.18 |
+| `doc_bson_1tx_c64` | 30.7 → 18,152.3 | **591.3×** | **97.9%** | 181,523 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.90 / 19.77 / 36.49 | — | 21.69 |
+| `row_template_v1_val_c1_b1024` | 96,563.2 → 96,051.2 | 1.0× | 100.0% | 956,120 | 4,392 | 0.46% (0.4573%) | 0 / 0 / 0 | `true` | 9.91 / 15.94 / 31.10 | 1,024.00 | 28.77 |
+| `doc_template_v1_val_c1_b1024` | 204.8 → 81,203.2 | **396.5×** | 84.5% | 808,198 | 3,834 | 0.47% (0.4721%) | 0 / 0 / 0 | `true` | 11.95 / 19.83 / 33.73 | 1,024.00 | 30.08 |
+| `doc_json_val_c1_b1024` | 204.8 → **86,425.6** | **422.0×** | **90.0%** | 860,779 | 3,477 | 0.40% (0.4023%) | 0 / 0 / 0 | `true` | 11.09 / 17.62 / 29.36 | 1,024.00 | 30.31 |
+| `doc_bson_val_c1_b1024` | 204.8 → 69,529.6 | **339.5×** | 72.4% | 692,497 | 2,799 | 0.40% (0.4026%) | 0 / 0 / 0 | `true` | 13.96 / 23.05 / 44.37 | 1,024.00 | 31.54 |
+| `row_template_v1_val_c1_b4096` | 110,592.0 → 110,182.4 | 1.0× | 100.0% | 1,096,006 | 5,818 | 0.53% (0.5280%) | 0 / 0 / 0 | `true` | 35.62 / 57.76 / 67.58 | 4,096.00 | 32.02 |
+| `doc_template_v1_val_c1_b4096` | 0.0 → 92,569.6 | from 0.0 | 84.0% | 920,758 | 4,938 | 0.53% (0.5334%) | 0 / 0 / 0 | `true` | 42.86 / 62.68 / 76.63 | 4,096.00 | 33.36 |
+| `doc_json_val_c1_b4096` | 0.0 → **101,990.4** | from 0.0 | **92.6%** | 1,014,971 | 4,933 | 0.48% (0.4837%) | 0 / 0 / 0 | `true` | 38.39 / 53.37 / 61.96 | 4,096.00 | 34.49 |
+| `doc_bson_val_c1_b4096` | 0.0 → 82,739.2 | from 0.0 | 75.1% | 824,068 | 3,324 | 0.40% (0.4017%) | 0 / 0 / 0 | `true` | 46.91 / 72.94 / 86.47 | 4,096.00 | 36.00 |
+| `row_template_v1_bat_p4_b1024_c1024` | 72,434.4 → 71,851.4 | 1.0× | 100.0% | 715,329 | 3,185 | 0.44% (0.4433%) | 0 / 0 / 0 | `true` | 14.01 / 20.39 / 47.16 | 253.80 | 22.90 |
+| `doc_template_v1_bat_p4_b1024_c1024` | 159.2 → 63,223.1 | **397.1×** | 88.0% | 629,757 | 2,474 | 0.39% (0.3913%) | 0 / 0 / 0 | `true` | 15.85 / 26.13 / 33.09 | 253.50 | 24.90 |
+| `doc_json_bat_p4_b1024_c1024` | 183.3 → **67,474.5** | **368.1×** | **93.9%** | 671,990 | 2,755 | 0.41% (0.4083%) | 0 / 0 / 0 | `true` | 14.88 / 23.66 / 29.46 | 253.57 | 24.92 |
+| `doc_bson_bat_p4_b1024_c1024` | 178.0 → 54,993.0 | **308.9×** | 76.5% | 547,656 | 2,274 | 0.41% (0.4135%) | 0 / 0 / 0 | `true` | 18.31 / 28.10 / 33.74 | 253.42 | 26.71 |
+| `row_template_v1_bat_p4_b1024_c4096` | 91,906.6 → 92,713.0 | 1.0× | 100.0% | 922,995 | 4,135 | 0.45% (0.4460%) | 0 / 0 / 0 | `true` | 43.14 / 64.16 / 77.51 | 983.17 | 27.96 |
+| `doc_template_v1_bat_p4_b1024_c4096` | 204.8 → 77,967.6 | **380.7×** | 84.1% | 775,984 | 3,692 | 0.47% (0.4735%) | 0 / 0 / 0 | `true` | 51.30 / 72.87 / 79.51 | 983.20 | 29.22 |
+| `doc_json_bat_p4_b1024_c4096` | 145.6 → **84,457.8** | **580.1×** | **91.1%** | 840,604 | 3,974 | 0.47% (0.4705%) | 0 / 0 / 0 | `true` | 47.52 / 69.56 / 76.59 | 979.79 | 29.01 |
+| `doc_bson_bat_p4_b1024_c4096` | 198.8 → 68,095.9 | **342.5×** | 73.4% | 678,118 | 2,841 | 0.42% (0.4172%) | 0 / 0 / 0 | `true` | 58.25 / 80.30 / 93.38 | 982.62 | 31.17 |
+
+Every cell verified `CollectionMeta` post-run: `row_template_v1_*` had `engine="row" format="template-v1" row_schema=true doc_constraints=false ordered_pk=false`; all 15 `doc_*` cells had `engine="document" format="<template-v1|json|bson>" row_schema=false doc_constraints=true ordered_pk=true`. Every cell exited `rc=0`, `balance_verified=true` (`100,000,000,000`), `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0` (all four `1-tx c=64` JSONs omit `ambiguous_commits` and log `ambiguous_commits=0` in `.bench.log`; `doc_template_v1_1tx_c64` recorded `first_error: pg error (40001): collections: transaction write conflict`, consistent with warmup since measured `failed=0, conflict_40001=0`, though raw logs carry no timestamp). Latencies reflect top-level `latency_p*_us` (`latency_per_transfer`); `latency_committed` differs by ≤ `0.06 ms` on batched cells.
+
+### 33b. Post-`#1938` `pprof` CPU & `alloc_space` Breakdown (6s CPU Window, 2s Warmup + 12s Test, Binary `MiB`)
+
+*Note: Go `pprof` prints binary `1024²`-byte units as `MB`; values below are labeled `MiB` to match disk and §32b units.*
+
+| Profile | TPS (Before → After) | Comp / Rej (Rej %) | CPU Total | `evalMultiDMLJoin` CPU `cum%` (Before → After) | `alloc_space` Total | Top `alloc_space` Symbols |
+|---|---:|---:|---:|---:|---:|---|
+| `doc_tv1_bat_c1024` | 126.5 → 62,048.9 | 742,073 / 2,514 (`0.3376%`) | 7,140 ms | 95.68% → **3.64%** (`0.26s`) | 3,290.47 MiB | `templateV1EncoderShapeCache.insert` `650.11 MiB` (`19.76%` flat), `evalMultiDMLJoin` `387.90 MiB` flat (`518.15 MiB` `cum`), `patchGeneralBuilder.buildPatchedObject` `242.03 MiB` flat (`295.54 MiB` `cum`), `prepareInsertDocsWithConstraints` `232.33 MiB` flat (`453.34 MiB` `cum`) |
+| `doc_json_bat_c1024` | 146.6 → 65,761.3 | 785,977 / 3,159 (`0.4003%`) | 7,290 ms | 95.67% → **4.94%** (`0.36s`) | 3,077.68 MiB | `evalMultiDMLJoin` `412.85 MiB` flat (`563.85 MiB` `cum`), `encoding/json.(*Decoder).refill` `363.68 MiB` (`11.82%` flat), `prepareInsertDocsWithConstraints` `244.80 MiB` flat (`482.32 MiB` `cum`), `encoding/json.NewDecoder` `227.07 MiB` (`7.38%` flat) |
+| `doc_bson_bat_c1024` | 162.8 → 54,754.8 | 654,936 / 2,121 (`0.3228%`) | 7,020 ms | 93.70% → **9.40%** (`0.66s`) | 3,120.76 MiB | `sanitizeForBSON` `360.09 MiB` (`11.54%` flat), `bson.init.func7` `302.03 MiB` (`9.68%` flat), `evalMultiDMLJoin` `297.83 MiB` flat (`1,038.41 MiB` `cum`), `bson.MarshalExtJSON` `133.03 MiB` flat (`685.57 MiB` `cum`) |
+| `doc_tv1_1tx_c64` | 31.3 → 15,659.6 | 187,915 / 0 (`0.0000%`) | 26,580 ms | *(0 samples in `seekWithCursor`/`resolveMatchingIDs`/`scanDocuments`)* | 3,680.90 MiB | `newReadFromCapture` `508.93 MiB` (`13.83%` flat), `prepareInsertDocsWithConstraints` `208.67 MiB` flat (`286.68 MiB` `cum`), `RowFieldProjector.planForTemplate` `192.03 MiB` flat (`404.57 MiB` `cum`), `templateV1EncoderShapeCache.insert` `190.18 MiB` (`5.17%` flat) |
+
+All four `pprof` runs produced complete JSON, `.pb.gz`, and `balance_ok=true` logs with `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0` (no separate `rc` file is saved under `pprof/`; `doc_tv1_1tx_c64` omits `ambiguous_commits` in JSON, logs `ambiguous_commits=0` in `.bench.log`, and records `first_error: pg error (40001): collections: transaction write conflict`). Note that `cum` figures above are non-additive across nested frames. On `doc_tv1_1tx_c64`, `seekWithCursor.func1` (previously `65.64%` CPU) and `scanDocuments.func2` (previously `9,321.22 MiB` `alloc_space` `cum`, `96.71%`) both dropped to **0 samples**; top flat CPU is now `linux.Syscall6` (`3.21s`, `12.08%`), `runtime.futex` (`0.51s`, `1.92%`), and `runtime.nextFreeFast` (`0.35s`, `1.32%`).
+
+Top flat CPU on the three `bat_c1024` profiles shifted off SQL join scanning to hash/memtable/runtime work: `doc_tv1_bat_c1024` (`cmpbody` `5.04%`, `matchH2` `4.76%`, `cowDeltaFindSkip` `3.64%` flat / `7.84%` `cum`), `doc_json_bat_c1024` (`memclrNoHeapPointers` `5.08%`, `matchH2` `4.66%`, `cmpbody` `3.98%`, `searchStringBytes` `3.43%` flat / `5.08%` `cum`), and `doc_bson_bat_c1024` (`matchH2` `3.99%`, `searchStringBytes` `3.99%` flat / `5.98%` `cum`, `aeshashbody` `2.85%`). Remaining `RowSchema`-only fast paths (`tryExecuteDirectPKPointSelectInTx`, `deltaRebaseBaseEligible`) and per-format `template-v1`/`json`/`bson` codec allocation overhead explain the remaining `1.5%–27.6%` gap to `ENGINE = row`.
