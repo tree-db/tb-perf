@@ -4950,3 +4950,64 @@ Verified across **3 bounded exclusive `host111` stages** (`clease_d67b1cedbc30a9
 | **`P4`** | **`475,089`** | **`475,089`** | **`0`** | **`0`** | **`50,207`** | **`724.39 MiB` (`759,573,648 B`)** | **`21,826`** (`353,351 - 331,525`) | `1` | `37,672 / 255,560` |
 
 **Key Diagnostic Finding for Wave 28:** `semanticCleanupLoop` is **100% drained** across all 4 profiles (`semantic_pending=0`, `semantic_failed=0`), **definitively ruling out** a cleanup FIFO backlog hypothesis. Yet `P4` retains **`50,207` active `external_leases`** (`724.39 MiB`, `+126 MiB` vs `P1`/`P3`), while `P4` `alloc_space` is led by `#1` `cowbtree.Map.allocItems` (`94.15 MiB`), `#2` `allocCowDeltaEntrySlab` (`81.55 MiB`), `#3` startup `ConfigureAcceptedPrefix` (`64.04 MiB`), `#4` `nativeDualPrimaryBatchLeaseFreelist.get` (`57.58 MiB`), `#5` `BeginTransaction` (`43.51 MiB`), `#6` `NewBoundedRetainingLargeEntries` (`40.50 MiB`), and `#7` `OwnedMap.SetSingle` (`38.01 MiB`). Tracing the exact owner keeping those `~50k` leases alive (plus closing `cow_batch.go`'s `returnedCustody == true` `releaseAfterComplete()` gap to knock the last `38,732` `SetNativeSemanticPublication` objects toward `0`, and inspecting `withConnStatementContext` `98k` allocs) is the highest-leverage Wave 28 target.
+
+---
+
+## 32. `ENGINE = document` (`template-v1`, `json`, `bson`) vs `ENGINE = row` (`template-v1`) on Exclusive `host171` (`tree-db/tb-perf#33`, PR `#1874`)
+
+- **Date:** `2026-12-29`
+- **Host:** `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64), exclusive compute lease `clease_10bda2306b38c827` (released after cleanup; `/tmp/tbperf_doc_cmp` removed).
+- **Pinned Sources:**
+  - `tree-db/treedb`: `306cee70c099cfcf67bea059191ec192244d6267` (squash-merge of PR `#1874`, `#1865`, closing `#1862`–`#1865` document constraint DDL/DML support)
+  - `tree-db/tb-perf`: `29ecae0` (`fork/master`)
+- **Binary SHA-256 Digests (`results/doc_engine_cmp/binaries.sha256`, untracked):**
+  - `treedb-pgwire`: `c2a46fc660bb35e2f32b2ba1024b2a29b110794c6bb29e26c93dfd2a5a97ca04`
+  - `treedb-pgwire-pprof`: `921d0c603337fde6b298df6944b379feae64ec752df9bf1e4264e6f708cce103`
+  - `pgwire-bench`: `1d59421c3eb86fcf6b0c7955c92cd22faecc5061b142d4fee07590c0148e5ac5`
+  - `pgwire-pipeline-bench`: `d012adfa6437974e918596f5dcc3695661c6b286479af553ef877c9fdf48450e`
+- **Schema / Setup Bug Discovered (`-default-engine=document`):**
+  - In `protocol/pgwire/server.go:4075`, `rewriteCreateTableDefaultEngine` returns `sqlStr` unchanged when `eng == "" || eng == "document"`.
+  - In `sql/ddl.go:1358-1362`, when `!stmt.HasEngine && len(stmt.Columns) > 0`, `engine` defaults to `collections.EngineRow` (`document_format = "template-v1"`, `row_schema = true`).
+  - An initial 20-cell pass using plain `CREATE TABLE` with `-default-engine=document -format={template-v1,json,bson}` silently ran `ENGINE = row` (`template-v1`) on all four configs (`109.4k–110.2k TPS` and `33.4–33.5 MB` disk across all four). That pass was discarded.
+  - The real run below explicitly created both tables with `ENGINE = row` or `ENGINE = document WITH (document_format = 'template-v1'|'json'|'bson')` using the exact unmodified column/constraint DDL, seeded 100,000 accounts (`balance = 1,000,000`), ran unmodified `pgwire-bench`/`pgwire-pipeline-bench` with `-init=false`, and verified persisted `CollectionMeta` post-run via `inspect_meta`.
+
+### 32a. Full 20-Cell Matrix (`-durability durable -check-balances=true`, 100k Accounts, Zipf `1.0`, 3s Warmup + 10s Test)
+
+| Cell | TPS | Completed | Rejected | Rej % (4dp) | Fail / `40001` / Ambig | `bal_ok` | `p50 / p99 / p999` (ms) | `effB` | Disk (MiB) | `row/doc` |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| `row_template_v1_1tx_c64` | 18,805.5 | 188,055 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.89 / 19.14 / 31.76 | — | 80.66 | baseline |
+| `doc_template_v1_1tx_c64` | 30.5 | 305 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 391.52 / 9,009.09 / 9,551.34 | — | 5.09 | **616.6×** |
+| `doc_json_1tx_c64` | 29.7 | 297 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 694.97 / 9,417.27 / 9,858.28 | — | 4.81 | **633.2×** |
+| `doc_bson_1tx_c64` | 30.7 | 307 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 807.26 / 10,546.49 / 11,047.41 | — | 5.76 | **612.6×** |
+| `row_template_v1_val_c1_b1024` | 96,563.2 | 960,862 | 4,770 | 0.49% (0.4940%) | 0 / 0 / 0 | `true` | 9.81 / 15.29 / 39.05 | 1,024.00 | 28.83 | baseline |
+| `doc_template_v1_val_c1_b1024` | 204.8 | 2,048 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 5,841.35 / 6,049.05 / 6,049.05 | 1,024.00 | 5.16 | **471.5×** |
+| `doc_json_val_c1_b1024` | 204.8 | 2,048 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 5,932.02 / 6,129.31 / 6,129.31 | 1,024.00 | 4.90 | **471.5×** |
+| `doc_bson_val_c1_b1024` | 204.8 | 2,048 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 6,025.29 / 6,215.47 / 6,215.47 | 1,024.00 | 5.84 | **471.5×** |
+| `row_template_v1_val_c1_b4096` | 110,592.0 | 1,099,793 | 6,127 | 0.55% (0.5540%) | 0 / 0 / 0 | `true` | 35.40 / 51.17 / 60.12 | 4,096.00 | 32.01 | baseline |
+| `doc_template_v1_val_c1_b4096` | 0.0 | 0 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.00 / 0.00 / 0.00 | 0.00 | 5.18 | *batch >10s* |
+| `doc_json_val_c1_b4096` | 0.0 | 0 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.00 / 0.00 / 0.00 | 0.00 | 4.92 | *batch >10s* |
+| `doc_bson_val_c1_b4096` | 0.0 | 0 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 0.00 / 0.00 / 0.00 | 0.00 | 5.87 | *batch >10s* |
+| `row_template_v1_bat_p4_b1024_c1024` | 72,434.4 | 721,283 | 3,061 | 0.42% (0.4226%) | 0 / 0 / 0 | `true` | 13.86 / 21.90 / 27.84 | 253.80 | 23.07 | baseline |
+| `doc_template_v1_bat_p4_b1024_c1024` | 159.2 | 1,592 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 5,870.32 / 6,920.44 / 6,920.56 | 318.40 | 5.14 | **455.0×** |
+| `doc_json_bat_p4_b1024_c1024` | 183.3 | 1,833 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 4,786.47 / 7,418.63 / 7,418.69 | 261.86 | 4.90 | **395.2×** |
+| `doc_bson_bat_p4_b1024_c1024` | 178.0 | 1,780 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 5,987.83 / 9,708.54 / 9,708.56 | 254.29 | 5.83 | **406.9×** |
+| `row_template_v1_bat_p4_b1024_c4096` | 91,906.6 | 914,771 | 4,295 | 0.47% (0.4673%) | 0 / 0 / 0 | `true` | 43.63 / 68.10 / 75.25 | 980.86 | 27.89 | baseline |
+| `doc_template_v1_bat_p4_b1024_c4096` | 204.8 | 2,048 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 5,926.12 / 11,961.26 / 11,961.29 | 1,024.00 | 5.16 | **448.8×** |
+| `doc_json_bat_p4_b1024_c4096` | 145.6 | 1,456 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 9,009.66 / 9,013.01 / 9,013.03 | 728.00 | 4.91 | **631.2×** |
+| `doc_bson_bat_p4_b1024_c4096` | 198.8 | 1,988 | 0 | 0.00% (0.0000%) | 0 / 0 / 0 | `true` | 9,344.45 / 12,555.27 / 12,555.35 | 662.67 | 5.83 | **462.3×** |
+
+Every cell verified `CollectionMeta` post-run: `row_template_v1_*` had `engine="row" format="template-v1" row_schema=true doc_constraints=false ordered_pk=false`; all 15 `doc_*` cells had `engine="document" format="<template-v1|json|bson>" row_schema=false doc_constraints=true ordered_pk=true`. Every cell exited `rc=0`, `balance_verified=true` (`100,000,000,000`). Note that `Rejected %` is `0.0000%` on all `doc_*` runs simply because `<= 2,048` transfers completed in 10s (not enough to exhaust account `#1`'s initial balance of `1,000,000`).
+
+### 32b. Paired `pprof` CPU & `alloc_space` Root-Cause Comparison (6s CPU Window, 2s Warmup + 12s Test, Binary `MiB`)
+
+*Note: Go `pprof` prints binary `1024²`-byte units as `MB`; values below are labeled `MiB` to match disk and §31d units.*
+
+| Profile | TPS (`bal_ok=true`, `fail=0`) | CPU Total Samples | Dominant CPU Symbols (`cum%`) | `alloc_space` Total | Dominant `alloc_space` Symbols |
+|---|---:|---:|---|---:|---|
+| `row_tv1_bat_c1024` | 72,200.5 | 6,690 ms | `cowBulkRuns.get` `10.61%`, `cowDeltaFindSkip` `6.58%`, `matchH2` `5.23%`, `searchStringBytes` `3.44%` | 577.06 MiB | `allocCowDeltaEntrySlab` `83.70 MiB` (`14.51%`), `ConfigureAcceptedPrefix` `64.04 MiB` (`11.10%`), `cowBulkInitPayloadEncoder` `40.65 MiB` (`7.04%`) |
+| `doc_tv1_bat_c1024` | 126.5 | 6,250 ms | **`evalMultiDMLJoin` `95.68%`**, `compiledMemExpr.evalBool` `86.72%`, `CompiledExpr.Eval` `69.76%` | 633.79 MiB | `loadCollectionToMemTableInTx.func5` `208.91 MiB` cum (`32.96%`), `evalMultiDMLJoin` `270.91 MiB` cum (`42.75%`), `prepareInsertDocsWithConstraints` `56.60 MiB` cum (`8.93%`) |
+| `doc_json_bat_c1024` | 146.6 | 6,240 ms | **`evalMultiDMLJoin` `95.67%`**, `compiledMemExpr.evalBool` `86.38%`, `CompiledExpr.Eval` `71.31%` | 491.64 MiB | `loadCollectionToMemTableInTx.func5` `171.60 MiB` cum (`34.90%`), `Transaction.Scan.func2` `229.64 MiB` cum (`46.71%`), `evalMultiDMLJoin` `222.37 MiB` cum (`45.23%`) |
+| `doc_bson_bat_c1024` | 162.8 | 6,350 ms | **`evalMultiDMLJoin` `93.70%`**, `compiledMemExpr.evalBool` `84.41%`, `CompiledExpr.Eval` `71.18%` | 813.14 MiB | `loadCollectionToMemTableInTx.func5` `412.74 MiB` cum (`50.76%`, incl. `bson.MarshalExtJSON` `305.03 MiB` cum / `37.51%` and `bson.newBufferedDocumentReader` `155.01 MiB` cum / `19.06%`) |
+| `doc_tv1_1tx_c64` | 31.3 | 53,110 ms | **`seekWithCursor.func1` `65.64%`**, `COWRoot.SeekGE` `63.55%`, `cmpbody` `26.62%` | 9,637.91 MiB | **`scanDocuments.func2` `9,321.22 MiB` cum (`96.71%`)**, `Transaction.Scan.func2` `4,639.59 MiB` cum (`48.14%`), `resolveMatchingIDsInTx` `4,390.61 MiB` cum (`45.56%`) |
+
+`ENGINE = document` tables carry `row_schema=false` and therefore bypass `RowSchema`-only fast paths (`tryExecuteDirectPKPointSelectInTx`, `tryLoadMultiDMLTargetByPK`, `deltaRebaseBaseEligible`, `uniquePKCol`). Extending ordered-PK point lookups and PK-targeted batch loading to `DocumentConstraints{OrderedPrimaryKeyIDs: true}` (plus fixing `rewriteCreateTableDefaultEngine` in `protocol/pgwire/server.go:4075`) is the highest-leverage follow-up if `ENGINE = document` OLTP performance is a goal.

@@ -184,6 +184,30 @@ Merged Wave 27 PRs in `tree-db/treedb`: `#1850` (pooled `*cowNativeOwner` + `sem
 
 </details>
 
+## `ENGINE = document` vs `ENGINE = row` (Same-Host `host171`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64) with `tree-db/treedb@306cee70c099cfcf67bea059191ec192244d6267` and `tree-db/tb-perf@29ecae0` (`-durability durable -check-balances=true`, 100,000 accounts, `initial_balance = 1,000,000`, Zipf `1.0`, 3s warmup + 10s test). Absolute numbers are **not** directly comparable to `host111` tables above; the `ENGINE = row` baseline below was measured in the same `host171` run.
+
+**Caveat on `CREATE TABLE` defaults:** `treedb-pgwire -default-engine=document -format=...` currently leaves plain `CREATE TABLE` SQL unchanged (`protocol/pgwire/server.go:4075`), and `sql/ddl.go:1358-1362` promotes any table with declared columns and no explicit `ENGINE =` clause to `ENGINE = row` (`template-v1`, `row_schema=true`). For this comparison, tables were created with explicit `ENGINE = row` or `ENGINE = document WITH (document_format = 'template-v1'|'json'|'bson')` using the exact unmodified column/constraint DDL, seeded with 100,000 accounts, run with unmodified clients (`-init=false`), and verified post-run via `CollectionMeta` inspection (`engine`, `document_format`, `row_schema`, `document_constraints`, `ordered_pk`).
+
+| Workload (Durable Local TCP, `host171`) | `row` / `template-v1` | `document` / `template-v1` | `document` / `json` | `document` / `bson` |
+|---|---:|---:|---:|---:|
+| `1-tx` `c=64` | **18,805.5 TPS** (`80.66 MiB`) | 30.5 TPS (`5.09 MiB`, 616.6× slower) | 29.7 TPS (`4.81 MiB`, 633.2× slower) | 30.7 TPS (`5.76 MiB`, 612.6× slower) |
+| `values` `c=1, b=1024` | **96,563.2 TPS** (`28.83 MiB`) | 204.8 TPS (`5.16 MiB`, 471.5× slower) | 204.8 TPS (`4.90 MiB`, 471.5× slower) | 204.8 TPS (`5.84 MiB`, 471.5× slower) |
+| `values` `c=1, b=4096` | **110,592.0 TPS** (`32.01 MiB`) | 0.0 TPS* (`5.18 MiB`) | 0.0 TPS* (`4.92 MiB`) | 0.0 TPS* (`5.87 MiB`) |
+| `batcher` `p4, b1024, c=1024` | **72,434.4 TPS** (`23.07 MiB`) | 159.2 TPS (`5.14 MiB`, 455.0× slower) | 183.3 TPS (`4.90 MiB`, 395.2× slower) | 178.0 TPS (`5.83 MiB`, 406.9× slower) |
+| `batcher` `p4, b1024, c=4096` | **91,906.6 TPS** (`27.89 MiB`) | 204.8 TPS (`5.16 MiB`, 448.8× slower) | 145.6 TPS (`4.91 MiB`, 631.2× slower) | 198.8 TPS (`5.83 MiB`, 462.3× slower) |
+
+*\*Zero batches completed within the 10s measurement window (`rc=0`, `balance_verified=true`); disk sizes are smaller on document runs only because far fewer transfer rows were written.*
+
+Every one of the 20 cells exited `0`, passed `balance_verified=true` (`100,000,000,000`), and reported `0` failed transfers, `0` SQLSTATE `40001`, and `0` ambiguous commits during the measured window (`first_error` captured non-measured warmup `40001` on `row` `1-tx c=64` and teardown socket-close errors on the `doc_*` `1-tx c=64` and `batcher c=4096` cells). `Rejected %` (`Rejected / (Completed + Rejected)`) was `0.00%` (`0.0000%`) for all 15 `document` cells and `row` `1-tx c=64`, and `0.49%` (`0.4940%`), `0.55%` (`0.5540%`), `0.42%` (`0.4226%`), and `0.47%` (`0.4673%`) for `row` `val_c1_b1024`, `val_c1_b4096`, `bat_c1024`, and `bat_c4096`.
+
+**Why `ENGINE = document` is 395×–633× slower:** Format encoding (`template-v1` vs `json` vs `bson`) is not the primary bottleneck. `ENGINE = document` tables have `row_schema=false` and therefore bypass `RowSchema`-only fast paths (`tryExecuteDirectPKPointSelectInTx`, `tryLoadMultiDMLTargetByPK`, `deltaRebaseBaseEligible`, `uniquePKCol`). Paired 6s `pprof` captures on `host171` (binary `MiB`, reported as `MB` by Go `pprof`) show:
+- **`batcher` `p4, b1024, c=1024`:** `document` spends **93.7%–95.7% CPU in `evalMultiDMLJoin`** (69.8%–71.3% in `query.(*CompiledExpr).Eval`) and allocates `171.6–412.7 MiB` `cum` in `loadCollectionToMemTableInTx.func5` scanning all 100,000 accounts per batch (`bson` includes `305.0 MiB` `cum` in `bson.MarshalExtJSON` and `155.0 MiB` `cum` in `bson.newBufferedDocumentReader` inside that call).
+- **`1-tx` `c=64`:** `document` (`template-v1`) allocates **`9,321.2 MiB` `cum` (96.71%) in `scanDocuments.func2`** and spends **65.6% CPU in `nativeDomainRead.seekWithCursor.func1`** doing full scans per transfer (`resolveMatchingIDsInTx`: `4,390.6 MiB` `cum`, 45.56%).
+
+Full 20-cell details, latencies, `CollectionMeta` checks, binary SHA-256 digests, and `pprof` top tables are archived in Section 32 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
