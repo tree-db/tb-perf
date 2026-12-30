@@ -5066,3 +5066,58 @@ Every cell verified `CollectionMeta` post-run: `row_template_v1_*` had `engine="
 All four `pprof` runs produced complete JSON, `.pb.gz`, and `balance_ok=true` logs with `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0` (no separate `rc` file is saved under `pprof/`; `doc_tv1_1tx_c64` omits `ambiguous_commits` in JSON, logs `ambiguous_commits=0` in `.bench.log`, and records `first_error: pg error (40001): collections: transaction write conflict`). Note that `cum` figures above are non-additive across nested frames. On `doc_tv1_1tx_c64`, `seekWithCursor.func1` (previously `65.64%` CPU) and `scanDocuments.func2` (previously `9,321.22 MiB` `alloc_space` `cum`, `96.71%`) both dropped to **0 samples**; top flat CPU is now `linux.Syscall6` (`3.21s`, `12.08%`), `runtime.futex` (`0.51s`, `1.92%`), and `runtime.nextFreeFast` (`0.35s`, `1.32%`).
 
 Top flat CPU on the three `bat_c1024` profiles shifted off SQL join scanning to hash/memtable/runtime work: `doc_tv1_bat_c1024` (`cmpbody` `5.04%`, `matchH2` `4.76%`, `cowDeltaFindSkip` `3.64%` flat / `7.84%` `cum`), `doc_json_bat_c1024` (`memclrNoHeapPointers` `5.08%`, `matchH2` `4.66%`, `cmpbody` `3.98%`, `searchStringBytes` `3.43%` flat / `5.08%` `cum`), and `doc_bson_bat_c1024` (`matchH2` `3.99%`, `searchStringBytes` `3.99%` flat / `5.98%` `cum`, `aeshashbody` `2.85%`). Remaining `RowSchema`-only fast paths (`tryExecuteDirectPKPointSelectInTx`, `deltaRebaseBaseEligible`) and per-format `template-v1`/`json`/`bson` codec allocation overhead explain the remaining `1.5%–27.6%` gap to `ENGINE = row`.
+
+---
+
+## 34. Post-D-Wave (`#1951`) `ENGINE = document` vs `ENGINE = row` Re-Benchmark (`tree-db/treedb@9dcca699`, `host171`)
+
+Exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; `clease_199b63f54cf0303d`), `tree-db/tb-perf@201b36626739ddb575d45f9e742b1eea7a0fec43`, `tree-db/treedb@9dcca699fe933d6e1cce42088b53881293f73d87` (D1 `#1952` `db830dd6`, D2 `#1953` `fcea2ca5`, D3 `#1954` `9af81c38`, D4 `#1977` `9dcca699`, D5 `#1975` `3d49f272`; peer PR `#1918` touching `native_json_read.go` and `template_v1_patch.go` was still open and is excluded).
+
+- **Setup:** 100,000 accounts (`initial_balance = 1,000,000`), Zipf `1.0`, `-durability durable`, `-check-balances=true`, 3s warmup + 10s test (matrix) / 2s warmup + 12s test (`pprof`). Fresh per-cell `seed_schema` initialization was used instead of `cp -a` to satisfy TreeDB's physical-identity manifest check on `leaf_vlog/value-l255-000001.log`. Every cell exited `0`, verified `20/20` persisted `CollectionMeta` (all 5 `row` cells report `ordered_pk=true` via `RowSchema.OrderedPrimaryKeyIDs` vs `ordered_pk=false` in the `1eec4467` `meta/*.txt` dump, and all 15 `document` cells report `ordered_pk=true` via `DocumentConstraints.OrderedPrimaryKeyIDs`), passed `balance_verified=true` (`100,000,000,000`), and reported `0` failed transfers, `0` SQLSTATE `40001`, and `0` ambiguous commits during the measured window (`1-tx c=64` JSONs omit `ambiguous_commits` and log `ambiguous_commits=0` in `.bench.log`; `row_template_v1_1tx_c64`, `doc_template_v1_1tx_c64`, and `pprof/doc_tv1_1tx_c64` recorded a `40001` in `first_error` consistent with warmup since measured `failed=0, conflict_40001=0`, though raw logs carry no timestamp).
+- **Binary SHA-256 digests (`results/doc_engine_after_d_wave/binaries.sha256`, untracked):**
+  - `treedb-pgwire`: `abab6192a4983d6ed43f97d0ccfd66bff539761bca83cf6a2c2f87b098cbf704`
+  - `treedb-pgwire-pprof`: `0de9369eb1f4d64783d5953dba4c712eb7b68cfdd5c0a8a8bf02869bf9e1356f`
+  - `pgwire-bench`: `150ffda33428f3181d344fa230fb09eb095ea1eedd1f47b074c7086e10b94739`
+  - `pgwire-pipeline-bench`: `e422894c52461dc0c4c9336df4de8d414503eadaa7bafe07630692b712a062fd`
+
+### 34a. Full 20-Cell Matrix (`1eec4467` → `9dcca699`, `Rejected %` = `Rejected / (Completed + Rejected)`)
+
+| Cell | Before TPS (`1eec4467`) | After TPS (`9dcca699`) | Delta | % of `row` | Comp / Rej (`Rej %`, 4dp) | `p50` / `p99` / `p999` (µs) | Dir Size (`MiB`, old → new) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `row_template_v1_1tx_c64` | 18,540.6 | 18,450.1 | −0.5% | 100.0% | 184,501 / 0 (`0.00%`, `0.0000%`) | 890 / 19,539 / 32,963 | 81.07 → 81.98 |
+| `doc_template_v1_1tx_c64` | 15,915.5 | 16,937.8 | **+6.4%** | **91.8%** | 169,378 / 0 (`0.00%`, `0.0000%`) | 1,004 / 21,390 / 34,821 | 16.34 → 17.39 |
+| `doc_json_1tx_c64` | 18,261.3 | 15,520.1 | −15.0% | 84.1% | 155,201 / 0 (`0.00%`, `0.0000%`) | 2,213 / 18,652 / 37,201 | 16.18 → 16.72 |
+| `doc_bson_1tx_c64` | 18,152.3 | 17,484.3 | −3.7% | **94.8%** | 174,843 / 0 (`0.00%`, `0.0000%`) | 2,258 / 17,252 / 30,371 | 21.69 → 20.43 |
+| `row_template_v1_val_c1_b1024` | 96,051.2 | 95,129.6 | −1.0% | 100.0% | 946,700 / 4,596 (`0.48%`, `0.4831%`) | 9,980 / 14,792 / 38,657 | 28.77 → 43.59 |
+| `doc_template_v1_val_c1_b1024` | 81,203.2 | 82,739.2 | +1.9% | 87.0% | 824,144 / 3,248 (`0.39%`, `0.3926%`) | 11,524 / 17,559 / 36,170 | 30.08 → 41.29 |
+| `doc_json_val_c1_b1024` | 86,425.6 | **102,092.8** | **+18.1%** | **107.3%** | 1,016,644 / 4,284 (`0.42%`, `0.4196%`) | 9,255 / 15,574 / 62,718 | 30.31 → 38.41 |
+| `doc_bson_val_c1_b1024` | 69,529.6 | 82,432.0 | **+18.6%** | 86.7% | 820,244 / 4,076 (`0.49%`, `0.4945%`) | 11,746 / 18,084 / 44,312 | 31.54 → 38.47 |
+| `row_template_v1_val_c1_b4096` | 110,182.4 | 109,363.2 | −0.7% | 100.0% | 1,088,732 / 4,900 (`0.45%`, `0.4480%`) | 35,332 / 53,435 / 58,765 | 32.02 → 47.13 |
+| `doc_template_v1_val_c1_b4096` | 92,569.6 | 94,208.0 | +1.8% | 86.1% | 938,282 / 3,798 (`0.40%`, `0.4032%`) | 41,438 / 59,653 / 67,909 | 33.36 → 44.70 |
+| `doc_json_val_c1_b4096` | 101,990.4 | **119,193.6** | **+16.9%** | **109.0%** | 1,186,189 / 5,747 (`0.48%`, `0.4822%`) | 32,552 / 53,079 / 64,093 | 34.49 → 44.57 |
+| `doc_bson_val_c1_b4096` | 82,739.2 | 99,123.2 | **+19.8%** | **90.6%** | 986,455 / 4,777 (`0.48%`, `0.4819%`) | 39,213 / 54,710 / 70,159 | 36.00 → 45.21 |
+| `row_template_v1_bat_p4_b1024_c1024` | 71,851.4 | 70,060.5 | −2.5% | 100.0% | 697,450 / 3,155 (`0.45%`, `0.4503%`) | 14,405 / 21,257 / 28,724 | 22.90 → 32.64 |
+| `doc_template_v1_bat_p4_b1024_c1024` | 63,223.1 | 62,145.5 | −1.7% | 88.7% | 619,135 / 2,320 (`0.37%`, `0.3733%`) | 16,161 / 25,467 / 38,988 | 24.90 → 35.32 |
+| `doc_json_bat_p4_b1024_c1024` | 67,474.5 | **76,502.5** | **+13.4%** | **109.2%** | 762,540 / 2,485 (`0.32%`, `0.3248%`) | 13,057 / 20,805 / 92,472 | 24.92 → 31.53 |
+| `doc_bson_bat_p4_b1024_c1024` | 54,993.0 | 63,453.7 | **+15.4%** | **90.6%** | 631,518 / 3,019 (`0.48%`, `0.4758%`) | 15,900 / 24,944 / 35,888 | 26.71 → 32.00 |
+| `row_template_v1_bat_p4_b1024_c4096` | 92,713.0 | 90,695.1 | −2.2% | 100.0% | 902,526 / 4,425 (`0.49%`, `0.4879%`) | 44,014 / 70,193 / 80,354 | 27.96 → 42.67 |
+| `doc_template_v1_bat_p4_b1024_c4096` | 77,967.6 | 79,005.2 | +1.3% | 87.1% | 786,562 / 3,490 (`0.44%`, `0.4417%`) | 50,767 / 73,921 / 77,908 | 29.22 → 40.32 |
+| `doc_json_bat_p4_b1024_c4096` | 84,457.8 | **98,701.1** | **+16.9%** | **108.8%** | 981,924 / 5,087 (`0.52%`, `0.5154%`) | 40,468 / 60,159 / 67,705 | 29.01 → 37.47 |
+| `doc_bson_bat_p4_b1024_c4096` | 68,095.9 | 80,023.2 | **+17.5%** | 88.2% | 796,388 / 3,844 (`0.48%`, `0.4804%`) | 49,808 / 73,571 / 77,813 | 31.17 → 37.72 |
+
+*Disk sizes are total directory bytes (`du -sb`, including WAL) after fresh per-cell `seed_schema` initialization and clean server shutdown; the `+5.29 to +15.11 MiB` (`~5–15 MiB`) increase on batched cells vs `1eec4467` reflects the extra pre-run durable WAL/checkpoint generation created by closing and reopening the freshly seeded directory.*
+
+### 34b. Post-D-Wave `pprof` CPU & `alloc_space` Breakdown (6s CPU Window, 2s Warmup + 12s Test, Binary `MiB`)
+
+*Note: Go `pprof` prints binary `1024²`-byte units as `MB`; values below are labeled `MiB` to match disk and §33b units. `cum` figures are non-additive across nested frames.*
+
+| Profile | TPS (Before → After) | Comp / Rej (`Rej %`, 4dp) | CPU Total | `evalMultiDMLJoin` CPU `cum%` | `alloc_space` Total (Before → After) | Top `alloc_space` Symbols |
+|---|---:|---:|---:|---:|---:|---|
+| `doc_tv1_bat_c1024` | 62,048.9 → 62,157.1 (`+0.2%`) | 742,758 / 3,127 (`0.42%`, `0.4192%`) | 6,830 ms | 3.64% → **3.51%** (`0.24s`) | 3,290.47 → **1,066.84 MiB** (**−67.6%**) | `patchGeneralBuilder.buildPatchedObject` `147.52 MiB` flat (`173.02 MiB` `cum`), `TemplateV1Encoder.includeTemplateV1Record` `112.03 MiB`, `allocCowDeltaEntrySlab` `105.71 MiB`, `execInsertInTx` `65.08 MiB` flat (`290.35 MiB` `cum`), `ConfigureAcceptedPrefix` `64.04 MiB`, `prepareInsertDocsWithConstraints` `40.63 MiB` flat (`64.05 MiB` `cum`), `evalMultiDMLJoin` `3.50 MiB` flat (`16.58 MiB` `cum`) |
+| `doc_json_bat_c1024` | 65,761.3 → **77,078.2** (`+17.2%`) | 920,942 / 3,996 (`0.43%`, `0.4320%`) | 6,900 ms | 4.94% → **4.78%** (`0.33s`) | 3,077.68 → **612.38 MiB** (**−80.1%**) | `allocCowDeltaEntrySlab` `82.83 MiB`, `ConfigureAcceptedPrefix` `64.04 MiB`, `cowBulkInitPayloadEncoder` `43.13 MiB`, `prepareInsertDocsWithConstraints` `32.09 MiB` flat (`57.55 MiB` `cum`), `evalMultiDMLJoin` `3.50 MiB` flat (`10.71 MiB` `cum`) |
+| `doc_bson_bat_c1024` | 54,754.8 → **62,497.2** (`+14.1%`) | 746,677 / 3,290 (`0.44%`, `0.4387%`) | 6,760 ms | 9.40% → **2.66%** (`0.18s`) | 3,120.76 → **1,032.76 MiB** (**−66.9%**) | `reflect.mapassign_faststr0` `119.03 MiB`, `allocCowDeltaEntrySlab` `107.30 MiB`, `cowBulkInitPayloadEncoder` `67.98 MiB`, `ConfigureAcceptedPrefix` `64.04 MiB`, `prepareInsertDocsWithConstraints` `55.65 MiB` flat (`80.02 MiB` `cum`), `bson.Marshal` `28.00 MiB` flat (`92.50 MiB` `cum`), `evalMultiDMLJoin` `2.00 MiB` flat (`6.64 MiB` `cum`) |
+| `doc_tv1_1tx_c64` | 15,659.6 → 15,797.8 (`+0.9%`) | 189,574 / 0 (`0.00%`, `0.0000%`) | 24,470 ms | *(0 samples in `evalMultiDMLJoin`/`seekWithCursor`/`scanDocuments`)* | 3,680.90 → **1,541.72 MiB** (**−58.1%**) | `newReadFromCapture` `182.66 MiB`, `prepareInsertDocsWithConstraints` `145.54 MiB` flat (`166.98 MiB` `cum`), `RowFieldProjector.planForTemplate` `74.51 MiB` flat (`180.53 MiB` `cum`), `cowbtree.Map.allocItems` `70.62 MiB`, `buildPatchedObject` `69.01 MiB` flat (`80.51 MiB` `cum`) |
+
+**Targeted D1–D4 allocators eliminated (0 samples in unfiltered `alloc_space` dumps):** `templateV1EncoderShapeCache.insert` (was `650.11 MiB` on `doc_tv1_bat_c1024`, `190.18 MiB` on `doc_tv1_1tx_c64`), `encoding/json.NewDecoder` + `(*Decoder).refill` (was `590.75 MiB` combined on `doc_json_bat_c1024`), `sanitizeForBSON` + `bson.MarshalExtJSON` + `bson.init.func7` (was `360.09 MiB` flat + `685.57 MiB` `cum` + `302.03 MiB` flat on `doc_bson_bat_c1024`).
+
+Top flat CPU symbols now reflect memtable/hash/runtime work: `doc_tv1_bat_c1024` (`matchH2` `5.12%`, `cowDeltaFindSkip` `3.95%` flat / `7.91%` `cum`, `cmpbody` `3.66%`), `doc_json_bat_c1024` (`cmpbody` `6.67%`, `matchH2` `4.93%`, `aeshashbody` `3.48%`, `cowDeltaFindSkip` `3.33%` flat / `7.68%` `cum`), `doc_bson_bat_c1024` (`matchH2` `4.59%`, `cmpbody` `3.85%`, `cowDeltaFindSkip` `2.96%` flat / `5.18%` `cum`), and `doc_tv1_1tx_c64` (`linux.Syscall6` `12.95%`, `runtime.futex` `2.04%`, `memclrNoHeapPointers` `1.19%`). Remaining `template-v1` and `bson` headroom is concentrated in `patchGeneralBuilder.buildPatchedObject` / `newReadFromCapture` (awaiting peer PR `#1918`), `TemplateV1Encoder.includeTemplateV1Record`, and `reflect`-based `bson.Marshal` / `mapCodec`.
