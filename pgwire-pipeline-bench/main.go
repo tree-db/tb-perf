@@ -88,14 +88,19 @@ func verifyLedgerRow(rows [][]string, expectedCount, expectedSum int64, requireN
 }
 
 func formatModeLabel(res Result) string {
+	var s string
 	switch res.Mode {
 	case modeValues:
-		return fmt.Sprintf("%s check_balances=%v", res.Mode, res.CheckBalances)
+		s = fmt.Sprintf("%s check_balances=%v", res.Mode, res.CheckBalances)
 	case modeBatcher:
-		return fmt.Sprintf("%s check_balances=%v pool=%d linger=%dus", res.Mode, res.CheckBalances, res.PoolConns, res.BatchLingerUS)
+		s = fmt.Sprintf("%s check_balances=%v pool=%d linger=%dus", res.Mode, res.CheckBalances, res.PoolConns, res.BatchLingerUS)
 	default:
-		return res.Mode
+		s = res.Mode
 	}
+	if res.GuardedRebase {
+		s += " guarded_rebase=true"
+	}
+	return s
 }
 
 func rollbackOrReconnect(c *pgConn, slot int, activeConns []*pgConn, connsMu *sync.Mutex, stop *atomic.Bool, dial func() (*pgConn, error)) (*pgConn, error) {
@@ -267,22 +272,24 @@ func runValuesBatchWithMask(c *pgConn, batch []transfer, checkBalances bool) (co
 
 // runGuardedRebaseBatchWithMask executes a coalesced batch without a preliminary
 // SELECT ... FOR UPDATE round-trip by guarding UPDATE ... FROM (VALUES ...) with
-// AND accounts.balance + v.delta >= 0.
-// If updatedRows < len(sortedDeltaIDs), or if UPDATE/COMMIT returns server SQLSTATE 40001,
+// accounts.balance + v.delta >= 0 (2-column) or accounts.balance + v.min_dip >= 0
+// (3-column whenever any kept account dips sequentially below its net delta).
+// If updatedRows < len(sortedIDs), or if UPDATE/COMMIT returns server SQLSTATE 40001,
 // it immediately executes ROLLBACK (never committing partial credits) and re-executes
 // the batch via runValuesBatchWithMask(c, batch, true).
 func runGuardedRebaseBatchWithMask(c *pgConn, batch []transfer) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
 	if len(batch) == 0 {
 		return 0, 0, nil, false, nil
 	}
-	deltas, sortedIDs, cerr := coalesceBatchDeltas(batch)
+	gd, cerr := coalesceGuardedBatchDeltas(batch)
 	if cerr != nil {
 		return 0, 0, nil, false, cerr
 	}
-	if len(sortedIDs) == 0 {
+	if gd.forceFallback || len(gd.sortedIDs) == 0 {
 		return runValuesBatchWithMask(c, batch, true)
 	}
-	guardedUpdateSQL := buildGuardedUpdateFromValuesSQL(sortedIDs, deltas)
+	expectedUpdated := uint64(len(gd.sortedIDs))
+	guardedUpdateSQL := buildGuardedUpdateSQL(gd)
 
 	if _, err = c.query("BEGIN"); err != nil {
 		return 0, 0, nil, false, err
@@ -304,13 +311,13 @@ func runGuardedRebaseBatchWithMask(c *pgConn, batch []transfer) (completed, reje
 		}
 		return 0, 0, nil, false, fmt.Errorf("guarded UPDATE missing row count tag (tags=%v)", uqr.tags)
 	}
-	if updated > uint64(len(sortedIDs)) {
+	if updated > expectedUpdated {
 		if _, rerr := c.query("ROLLBACK"); rerr != nil {
-			return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected and ROLLBACK failed: %w", updated, len(sortedIDs), rerr)
+			return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected and ROLLBACK failed: %w", updated, expectedUpdated, rerr)
 		}
-		return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected", updated, len(sortedIDs))
+		return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected", updated, expectedUpdated)
 	}
-	if updated < uint64(len(sortedIDs)) {
+	if updated < expectedUpdated {
 		if _, rerr := c.query("ROLLBACK"); rerr != nil {
 			return 0, 0, nil, false, rerr
 		}
@@ -958,51 +965,51 @@ func main() {
 	}
 
 	res := Result{
-		Label:              *label,
-		Mode:               *mode,
-		CheckBalances:      computeResultCheckBalances(*mode, *checkBalances),
-		Addr:               *addr,
-		BatchSize:          *batchSize,
-		EffectiveBatchSize: effectiveBatchSize(comp+rej, bc),
-		Concurrency:        *concurrency,
-		PoolConns:          poolConnsOut,
-		BatchLingerUS:      batchLingerUSOut,
-		NumAccounts:        *numAccounts,
-		Zipf:               *zipf,
-		WarmupSecs:         *warmupSecs,
-		TestSecs:           *testSecs,
-		TPS:                tps,
-		Completed:          comp,
-		Rejected:           rej,
-		RejectedPct:        rejPct,
-		RejectedPctExact:   rejPctExact,
-		Failed:             fail,
-		Conflict40001:      conflict40001.Load(),
-		BackpressureErrors: backpressureErrors.Load(),
-		OtherErrors:        otherErrors.Load(),
-		AmbiguousCommits:   ambiguousCommits.Load(),
-		ReconnectErrors:    reconnectErrors.Load(),
-		BatchesCompleted:   bc,
-		BatchesFailed:      bf,
-		LatencyP50US:       transferStats.P50US,
-		LatencyP95US:       transferStats.P95US,
-		LatencyP99US:       transferStats.P99US,
-		LatencyP999US:      transferStats.P999US,
-		LatencyPerTransfer: transferStats,
-		LatencyPerBatch:    batchStats,
-		LatencyCommitted:   compStats,
-		LatencyRejected:    rejStats,
-		LatencyFailed:      failStats,
-		BalanceVerified:    balanceOK,
-		ObservedBalanceSum: observed,
-		ExpectedBalanceSum: expected,
-		FirstError:         firstErr,
+		Label:                *label,
+		Mode:                 *mode,
+		CheckBalances:        computeResultCheckBalances(*mode, *checkBalances),
+		GuardedRebase:        *guardedRebase,
+		Addr:                 *addr,
+		BatchSize:            *batchSize,
+		EffectiveBatchSize:   effectiveBatchSize(comp+rej, bc),
+		Concurrency:          *concurrency,
+		PoolConns:            poolConnsOut,
+		BatchLingerUS:        batchLingerUSOut,
+		NumAccounts:          *numAccounts,
+		Zipf:                 *zipf,
+		WarmupSecs:           *warmupSecs,
+		TestSecs:             *testSecs,
+		TPS:                  tps,
+		Completed:            comp,
+		Rejected:             rej,
+		RejectedPct:          rejPct,
+		RejectedPctExact:     rejPctExact,
+		Failed:               fail,
+		Conflict40001:        conflict40001.Load(),
+		BackpressureErrors:   backpressureErrors.Load(),
+		OtherErrors:          otherErrors.Load(),
+		AmbiguousCommits:     ambiguousCommits.Load(),
+		ReconnectErrors:      reconnectErrors.Load(),
+		BatchesCompleted:     bc,
+		BatchesFailed:        bf,
+		LatencyP50US:         transferStats.P50US,
+		LatencyP95US:         transferStats.P95US,
+		LatencyP99US:         transferStats.P99US,
+		LatencyP999US:        transferStats.P999US,
+		LatencyPerTransfer:   transferStats,
+		LatencyPerBatch:      batchStats,
+		LatencyCommitted:     compStats,
+		LatencyRejected:      rejStats,
+		LatencyFailed:        failStats,
+		BalanceVerified:      balanceOK,
+		ObservedBalanceSum:   observed,
+		ExpectedBalanceSum:   expected,
+		ObservedAccountCount: ledger.Count,
+		ObservedMinBalance:   ledger.MinBalance,
+		FirstError:           firstErr,
 	}
 
 	modeLabel := formatModeLabel(res)
-	if *guardedRebase {
-		modeLabel += " guarded_rebase=true"
-	}
 	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d count=%d min=%d)\n",
 		res.Label, modeLabel, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
 		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
