@@ -287,6 +287,17 @@ func buildUpdateFromValuesSQL(sortedIDs []uint64, deltas map[uint64]int64) strin
 	return sb.String()
 }
 
+// buildGuardedUpdateFromValuesSQL builds a single PK-point-lookup
+// UPDATE ... FROM (VALUES ...) statement guarded by accounts.balance + v.delta >= 0
+// for unique sorted (id, net_delta) pairs, omitting zero-delta entries.
+func buildGuardedUpdateFromValuesSQL(sortedIDs []uint64, deltas map[uint64]int64) string {
+	base := buildUpdateFromValuesSQL(sortedIDs, deltas)
+	if base == "" {
+		return ""
+	}
+	return base + " AND accounts.balance + v.delta >= 0"
+}
+
 func buildMultiRowInsertSQL(accepted []transfer) string {
 	var sb strings.Builder
 	sb.Grow(64 + len(accepted)*24)

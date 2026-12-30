@@ -26,6 +26,67 @@ func computeResultCheckBalances(mode string, checkBalances bool) bool {
 	return checkBalances || (mode != modeValues && mode != modeBatcher)
 }
 
+func validateGuardedRebaseFlags(mode string, checkBalances, guardedRebase bool) error {
+	if !guardedRebase {
+		return nil
+	}
+	if mode != modeValues && mode != modeBatcher {
+		return fmt.Errorf("invalid -guarded-rebase=true with -mode %q: only supported for %q and %q", mode, modeValues, modeBatcher)
+	}
+	if !checkBalances {
+		return fmt.Errorf("invalid -guarded-rebase=true with -check-balances=false: requires -check-balances=true")
+	}
+	return nil
+}
+
+type ledgerStats struct {
+	Count      int64
+	MinBalance int64
+	SumBalance int64
+	CountOK    bool
+	MinOK      bool
+	SumOK      bool
+}
+
+func verifyLedgerRow(rows [][]string, expectedCount, expectedSum int64, requireNonNegative bool) (ledgerStats, bool, error) {
+	if len(rows) != 1 || len(rows[0]) != 3 {
+		return ledgerStats{}, false, fmt.Errorf("ledger verify returned unexpected shape: %d rows", len(rows))
+	}
+	parseField := func(idx int, name string) (int64, error) {
+		raw := strings.TrimSpace(rows[0][idx])
+		if raw == "" || strings.EqualFold(raw, "null") {
+			return 0, fmt.Errorf("ledger verify returned NULL/empty %s", name)
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("ledger verify parse %s %q failed: %w", name, raw, err)
+		}
+		return v, nil
+	}
+	cnt, err := parseField(0, "count")
+	if err != nil {
+		return ledgerStats{}, false, err
+	}
+	minBal, err := parseField(1, "min_balance")
+	if err != nil {
+		return ledgerStats{}, false, err
+	}
+	sumBal, err := parseField(2, "sum_balance")
+	if err != nil {
+		return ledgerStats{}, false, err
+	}
+	ls := ledgerStats{
+		Count:      cnt,
+		MinBalance: minBal,
+		SumBalance: sumBal,
+		CountOK:    cnt == expectedCount,
+		MinOK:      minBal >= 0,
+		SumOK:      sumBal == expectedSum,
+	}
+	ok := ls.CountOK && ls.SumOK && (!requireNonNegative || ls.MinOK)
+	return ls, ok, nil
+}
+
 func formatModeLabel(res Result) string {
 	switch res.Mode {
 	case modeValues:
@@ -204,6 +265,75 @@ func runValuesBatchWithMask(c *pgConn, batch []transfer, checkBalances bool) (co
 	return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
 }
 
+// runGuardedRebaseBatchWithMask executes a coalesced batch without a preliminary
+// SELECT ... FOR UPDATE round-trip by guarding UPDATE ... FROM (VALUES ...) with
+// AND accounts.balance + v.delta >= 0.
+// If updatedRows < len(sortedDeltaIDs), or if UPDATE/COMMIT returns server SQLSTATE 40001,
+// it immediately executes ROLLBACK (never committing partial credits) and re-executes
+// the batch via runValuesBatchWithMask(c, batch, true).
+func runGuardedRebaseBatchWithMask(c *pgConn, batch []transfer) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
+	if len(batch) == 0 {
+		return 0, 0, nil, false, nil
+	}
+	deltas, sortedIDs, cerr := coalesceBatchDeltas(batch)
+	if cerr != nil {
+		return 0, 0, nil, false, cerr
+	}
+	if len(sortedIDs) == 0 {
+		return runValuesBatchWithMask(c, batch, true)
+	}
+	guardedUpdateSQL := buildGuardedUpdateFromValuesSQL(sortedIDs, deltas)
+
+	if _, err = c.query("BEGIN"); err != nil {
+		return 0, 0, nil, false, err
+	}
+	uqr, uerr := c.queryDetailed(guardedUpdateSQL)
+	if uerr != nil {
+		if isServerPGError(uerr) && isConflict40001(uerr) && !c.broken {
+			if _, rerr := c.query("ROLLBACK"); rerr != nil {
+				return 0, 0, nil, false, rerr
+			}
+			return runValuesBatchWithMask(c, batch, true)
+		}
+		return 0, 0, nil, false, uerr
+	}
+	updated, ok := parseUpdateTagCount(uqr.tags)
+	if !ok {
+		if _, rerr := c.query("ROLLBACK"); rerr != nil {
+			return 0, 0, nil, false, fmt.Errorf("guarded UPDATE missing row count tag (tags=%v) and ROLLBACK failed: %w", uqr.tags, rerr)
+		}
+		return 0, 0, nil, false, fmt.Errorf("guarded UPDATE missing row count tag (tags=%v)", uqr.tags)
+	}
+	if updated > uint64(len(sortedIDs)) {
+		if _, rerr := c.query("ROLLBACK"); rerr != nil {
+			return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected and ROLLBACK failed: %w", updated, len(sortedIDs), rerr)
+		}
+		return 0, 0, nil, false, fmt.Errorf("guarded UPDATE affected %d rows > %d expected", updated, len(sortedIDs))
+	}
+	if updated < uint64(len(sortedIDs)) {
+		if _, rerr := c.query("ROLLBACK"); rerr != nil {
+			return 0, 0, nil, false, rerr
+		}
+		return runValuesBatchWithMask(c, batch, true)
+	}
+	if _, err = c.query(buildMultiRowInsertSQL(batch)); err != nil {
+		return 0, 0, nil, false, err
+	}
+	if qr, qerr := c.queryDetailed("COMMIT"); qerr != nil {
+		if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
+			return uint64(len(batch)), 0, nil, false, nil
+		}
+		if isServerPGError(qerr) && isConflict40001(qerr) && !c.broken {
+			if _, rerr := c.query("ROLLBACK"); rerr != nil {
+				return 0, 0, nil, false, rerr
+			}
+			return runValuesBatchWithMask(c, batch, true)
+		}
+		return 0, 0, nil, c.broken && !isServerPGError(qerr), qerr
+	}
+	return uint64(len(batch)), 0, nil, false, nil
+}
+
 func runPipelineBatch(c *pgConn, batch []transfer) (completed, rejected uint64, ambiguous bool, err error) {
 	if err = preparePipelineStmts(c); err != nil {
 		return 0, 0, false, err
@@ -323,6 +453,7 @@ func main() {
 	label := flag.String("label", "treedb_pgwire_pipeline", "Label for output")
 	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline | values | batcher")
 	checkBalances := flag.Bool("check-balances", true, "Check source balances with SELECT ... FOR UPDATE before writes (applies to -mode values and -mode batcher)")
+	guardedRebase := flag.Bool("guarded-rebase", false, "Use guarded UPDATE ... WHERE balance + delta >= 0 fast path with rollback + SELECT ... FOR UPDATE fallback on overdraft or 40001 (requires -mode values|batcher and -check-balances=true)")
 	batchSize := flag.Int("batch-size", 64, "Transfers per batched transaction/pipeline")
 	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers (caller goroutines in -mode batcher)")
 	poolConns := flag.Int("pool-conns", 4, "Persistent backend SQL connections for -mode batcher")
@@ -341,6 +472,10 @@ func main() {
 
 	if *mode != modeMultiRow && *mode != modePipeline && *mode != modeValues && *mode != modeBatcher {
 		fmt.Fprintf(os.Stderr, "invalid -mode %q: must be %q, %q, %q, or %q\n", *mode, modeMultiRow, modePipeline, modeValues, modeBatcher)
+		os.Exit(1)
+	}
+	if err := validateGuardedRebaseFlags(*mode, *checkBalances, *guardedRebase); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 	if *batchSize <= 0 {
@@ -461,6 +596,12 @@ func main() {
 	}
 
 	if *mode == modeBatcher {
+		runBatchFn := runValuesBatchWithMask
+		if *guardedRebase {
+			runBatchFn = func(c *pgConn, batch []transfer, _ bool) (uint64, uint64, []bool, bool, error) {
+				return runGuardedRebaseBatchWithMask(c, batch)
+			}
+		}
 		b := newMicroBatcher(batcherConfig{
 			poolConns:     *poolConns,
 			batchSize:     *batchSize,
@@ -468,7 +609,7 @@ func main() {
 			linger:        *batchLinger,
 			checkBalances: *checkBalances,
 			dial:          dial,
-			runBatch:      runValuesBatchWithMask,
+			runBatch:      runBatchFn,
 			metrics: batcherMetrics{
 				measure:            &measure,
 				stop:               &stop,
@@ -585,7 +726,12 @@ func main() {
 			runBatch = runPipelineBatch
 		case modeValues:
 			cb := *checkBalances
+			gr := *guardedRebase
 			runBatch = func(c *pgConn, batch []transfer) (uint64, uint64, bool, error) {
+				if gr {
+					comp, rej, _, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+					return comp, rej, ambig, err
+				}
 				return runValuesBatch(c, batch, cb)
 			}
 		}
@@ -769,22 +915,29 @@ func main() {
 	failStats := computeLatencyStats(latsFail)
 
 	expected := int64(*numAccounts) * *initialBalance
+	expectedCount := int64(*numAccounts)
+	requireNonNegative := computeResultCheckBalances(*mode, *checkBalances)
 	var observed int64
+	var ledger ledgerStats
 	balanceOK := false
 	vc, err := dialPG(*addr, *user, *db)
 	if err != nil {
 		recordErr(fmt.Errorf("balance verify dial failed: %w", err))
 	} else {
-		rows, qerr := vc.query("SELECT SUM(balance) FROM accounts")
+		rows, qerr := vc.query("SELECT COUNT(*), MIN(balance), SUM(balance) FROM accounts")
 		vc.close()
 		if qerr != nil {
 			recordErr(fmt.Errorf("balance verify query failed: %w", qerr))
 		} else {
-			obs, ok, verr := verifyBalanceValue(rows, expected)
+			ls, ok, verr := verifyLedgerRow(rows, expectedCount, expected, requireNonNegative)
 			if verr != nil {
 				recordErr(verr)
+			} else if !ok {
+				recordErr(fmt.Errorf("ledger conservation failed: count=%d (exp=%d) min_balance=%d (require_non_neg=%v) sum=%d (exp=%d)",
+					ls.Count, expectedCount, ls.MinBalance, requireNonNegative, ls.SumBalance, expected))
 			}
-			observed = obs
+			ledger = ls
+			observed = ls.SumBalance
 			balanceOK = ok
 		}
 	}
@@ -847,14 +1000,17 @@ func main() {
 	}
 
 	modeLabel := formatModeLabel(res)
-	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d)\n",
+	if *guardedRebase {
+		modeLabel += " guarded_rebase=true"
+	}
+	fmt.Printf("[%s mode=%s batch=%d eff=%.2f c=%d] %.1f TPS | completed=%d rejected=%d (%.2f%%, exact %.4f%%) failed=%d (conflict_40001=%d backpressure=%d other=%d) ambiguous_commits=%d batches_ok=%d batches_fail=%d | tx_p50=%dus tx_p95=%dus tx_p99=%dus tx_p999=%dus | batch_p50=%dus batch_p95=%dus batch_p99=%dus batch_p999=%dus | balance_ok=%v (obs=%d exp=%d count=%d min=%d)\n",
 		res.Label, modeLabel, res.BatchSize, res.EffectiveBatchSize, res.Concurrency,
 		res.TPS, res.Completed, res.Rejected, res.RejectedPct, res.RejectedPctExact,
 		res.Failed, res.Conflict40001, res.BackpressureErrors, res.OtherErrors, res.AmbiguousCommits,
 		res.BatchesCompleted, res.BatchesFailed,
 		res.LatencyPerTransfer.P50US, res.LatencyPerTransfer.P95US, res.LatencyPerTransfer.P99US, res.LatencyPerTransfer.P999US,
 		res.LatencyPerBatch.P50US, res.LatencyPerBatch.P95US, res.LatencyPerBatch.P99US, res.LatencyPerBatch.P999US,
-		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum)
+		res.BalanceVerified, res.ObservedBalanceSum, res.ExpectedBalanceSum, ledger.Count, ledger.MinBalance)
 	if res.FirstError != "" {
 		fmt.Printf("  first_error: %s\n", res.FirstError)
 	}
@@ -875,8 +1031,8 @@ func main() {
 		}
 	}
 	if !res.BalanceVerified {
-		fmt.Fprintf(os.Stderr, "balance verification FAILED: observed=%d expected=%d err=%s\n",
-			res.ObservedBalanceSum, res.ExpectedBalanceSum, res.FirstError)
+		fmt.Fprintf(os.Stderr, "balance verification FAILED: observed=%d expected=%d count=%d (exp=%d) min_balance=%d err=%s\n",
+			res.ObservedBalanceSum, res.ExpectedBalanceSum, ledger.Count, expectedCount, ledger.MinBalance, res.FirstError)
 		os.Exit(1)
 	}
 }

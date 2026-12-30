@@ -9,7 +9,9 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -769,4 +771,413 @@ func TestRunValuesBatchEdgeCases(t *testing.T) {
 		t.Fatalf("expected committed batch (comp=2, rej=0, ambig=false, err=nil, broken=true), got comp=%d rej=%d ambig=%v broken=%v err=%v",
 			comp, rej, ambig, c3.broken, err)
 	}
+}
+
+func TestBuildGuardedUpdateFromValuesSQL(t *testing.T) {
+	got := buildGuardedUpdateFromValuesSQL([]uint64{1, 2}, map[uint64]int64{1: -30, 2: 30})
+	want := "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1,-30),(2,30)) AS v(id, delta) WHERE accounts.id = v.id AND accounts.balance + v.delta >= 0"
+	if got != want {
+		t.Fatalf("buildGuardedUpdateFromValuesSQL mismatch:\ngot:  %s\nwant: %s", got, want)
+	}
+	if empty := buildGuardedUpdateFromValuesSQL(nil, nil); empty != "" {
+		t.Fatalf("expected empty SQL for nil inputs, got %q", empty)
+	}
+	if empty := buildGuardedUpdateFromValuesSQL([]uint64{1}, map[uint64]int64{1: 0}); empty != "" {
+		t.Fatalf("expected empty SQL for zero delta, got %q", empty)
+	}
+}
+
+func TestValidateGuardedRebaseFlags(t *testing.T) {
+	// When guarded-rebase=false, all existing combinations stay valid.
+	for _, m := range []string{modeMultiRow, modePipeline, modeValues, modeBatcher} {
+		for _, cb := range []bool{false, true} {
+			if err := validateGuardedRebaseFlags(m, cb, false); err != nil {
+				t.Fatalf("guarded-rebase=false must allow mode=%s check-balances=%v, got %v", m, cb, err)
+			}
+		}
+	}
+	// When guarded-rebase=true, only values/batcher with check-balances=true are allowed.
+	for _, m := range []string{modeValues, modeBatcher} {
+		if err := validateGuardedRebaseFlags(m, true, true); err != nil {
+			t.Fatalf("expected mode=%s check-balances=true guarded-rebase=true to be allowed, got %v", m, err)
+		}
+		if err := validateGuardedRebaseFlags(m, false, true); err == nil {
+			t.Fatalf("expected mode=%s check-balances=false guarded-rebase=true to be rejected", m)
+		}
+	}
+	for _, m := range []string{modeMultiRow, modePipeline} {
+		if err := validateGuardedRebaseFlags(m, true, true); err == nil {
+			t.Fatalf("expected mode=%s guarded-rebase=true to be rejected", m)
+		}
+	}
+}
+
+func TestVerifyLedgerRow(t *testing.T) {
+	ls, ok, err := verifyLedgerRow([][]string{{"100", "0", "1000000"}}, 100, 1000000, true)
+	if err != nil || !ok || ls.Count != 100 || ls.MinBalance != 0 || ls.SumBalance != 1000000 {
+		t.Fatalf("expected valid ledger, got ls=%+v ok=%v err=%v", ls, ok, err)
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"99", "10", "1000000"}}, 100, 1000000, true); err != nil || ok {
+		t.Fatalf("expected count mismatch to fail, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "-1", "1000000"}}, 100, 1000000, true); err != nil || ok {
+		t.Fatalf("expected negative min_balance to fail when requireNonNegative=true, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "-1", "1000000"}}, 100, 1000000, false); err != nil || !ok {
+		t.Fatalf("expected negative min_balance to pass when requireNonNegative=false, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "0", "999999"}}, 100, 1000000, true); err != nil || ok {
+		t.Fatalf("expected sum mismatch to fail, got ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "NULL", "1000000"}}, 100, 1000000, true); err == nil || ok {
+		t.Fatalf("expected NULL min_balance to error")
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "0"}}, 100, 1000000, true); err == nil || ok {
+		t.Fatalf("expected wrong column count to error")
+	}
+	if _, ok, err := verifyLedgerRow([][]string{{"100", "abc", "1000000"}}, 100, 1000000, true); err == nil || ok {
+		t.Fatalf("expected parse error for non-integer min_balance")
+	}
+}
+
+func parseValuesDeltaPairs(q string) []struct {
+	id    uint64
+	delta int64
+} {
+	const startTok = "FROM (VALUES "
+	const endTok = ") AS v(id, delta)"
+	si := strings.Index(q, startTok)
+	ei := strings.Index(q, endTok)
+	if si < 0 || ei < 0 || ei <= si+len(startTok) {
+		return nil
+	}
+	inner := q[si+len(startTok) : ei]
+	inner = strings.TrimPrefix(inner, "(")
+	inner = strings.TrimSuffix(inner, ")")
+	var out []struct {
+		id    uint64
+		delta int64
+	}
+	for _, tuple := range strings.Split(inner, "),(") {
+		parts := strings.Split(tuple, ",")
+		if len(parts) != 2 {
+			continue
+		}
+		id, err1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 64)
+		d, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+		if err1 == nil && err2 == nil {
+			out = append(out, struct {
+				id    uint64
+				delta int64
+			}{id: id, delta: d})
+		}
+	}
+	return out
+}
+
+func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T) {
+	newStatefulServer := func(t *testing.T, initBal map[uint64]int64, failFirstCommit40001 bool, concurrentAdjustOn40001 map[uint64]int64) (string, func() []string, func() map[uint64]int64, func()) {
+		t.Helper()
+		var mu sync.Mutex
+		queries := make([]string, 0, 16)
+		committed := make(map[uint64]int64, len(initBal))
+		for k, v := range initBal {
+			committed[k] = v
+		}
+		var staged map[uint64]int64
+		failedOnce40001 := false
+
+		addr, stop := startMockPGServerCustomQuery(t, func(c net.Conn, q string) {
+			mu.Lock()
+			defer mu.Unlock()
+			queries = append(queries, q)
+			switch {
+			case q == "BEGIN":
+				staged = make(map[uint64]int64)
+				writePGFrame(c, 'C', []byte("BEGIN\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "ROLLBACK":
+				staged = nil
+				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			case strings.HasPrefix(q, "SELECT id, balance"):
+				for _, id := range []uint64{1, 2} {
+					if bal, ok := committed[id]; ok {
+						writePGFrame(c, 'D', encodeDataRow(strconv.FormatUint(id, 10), strconv.FormatInt(bal, 10)))
+					}
+				}
+				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.Contains(q, "UPDATE accounts") && strings.Contains(q, "AND accounts.balance + v.delta >= 0"):
+				pairs := parseValuesDeltaPairs(q)
+				var updated int64
+				for _, p := range pairs {
+					if committed[p.id]+p.delta >= 0 {
+						staged[p.id] += p.delta
+						updated++
+					}
+				}
+				writePGFrame(c, 'C', []byte("UPDATE "+strconv.FormatInt(updated, 10)+"\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.Contains(q, "UPDATE accounts") && strings.Contains(q, "INSERT INTO transfers"):
+				pairs := parseValuesDeltaPairs(q)
+				for _, p := range pairs {
+					staged[p.id] += p.delta
+				}
+				writePGFrame(c, 'C', []byte("UPDATE "+strconv.Itoa(len(pairs))+"\x00"))
+				writePGFrame(c, 'C', []byte("INSERT 0 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(q, "INSERT INTO transfers"):
+				writePGFrame(c, 'C', []byte("INSERT 0 2\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "COMMIT":
+				if failFirstCommit40001 && !failedOnce40001 {
+					failedOnce40001 = true
+					staged = nil
+					for id, adj := range concurrentAdjustOn40001 {
+						committed[id] += adj
+					}
+					writePGFrame(c, 'E', []byte("SERROR\x00C40001\x00Mcould not serialize access\x00\x00"))
+					writePGFrame(c, 'Z', []byte{'E'})
+					return
+				}
+				for id, d := range staged {
+					committed[id] += d
+				}
+				staged = nil
+				writePGFrame(c, 'C', []byte("COMMIT\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			default:
+				writePGFrame(c, 'C', []byte("OK\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			}
+		})
+		getQueries := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]string, len(queries))
+			copy(out, queries)
+			return out
+		}
+		getBalances := func() map[uint64]int64 {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make(map[uint64]int64, len(committed))
+			for k, v := range committed {
+				out[k] = v
+			}
+			return out
+		}
+		return addr, getQueries, getBalances, stop
+	}
+
+	t.Run("all_pass_no_select_for_update", func(t *testing.T) {
+		addr, getQueries, getBalances, stop := newStatefulServer(t, map[uint64]int64{1: 100, 2: 100}, false, nil)
+		defer stop()
+
+		batch := []transfer{
+			{src: 1, dst: 2, amt: 30},
+			{src: 2, dst: 1, amt: 50},
+		}
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+		if err != nil || ambig || comp != 2 || rej != 0 || mask != nil {
+			t.Fatalf("got (comp=%d rej=%d mask=%v ambig=%v err=%v), want (2, 0, nil, false, nil)",
+				comp, rej, mask, ambig, err)
+		}
+		qs := getQueries()
+		if len(qs) != 4 {
+			t.Fatalf("expected 4 queries (BEGIN, guarded UPDATE, INSERT, COMMIT), got %d: %v", len(qs), qs)
+		}
+		if qs[0] != "BEGIN" {
+			t.Fatalf("query[0] = %q, want BEGIN", qs[0])
+		}
+		wantUpd := "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1,20),(2,-20)) AS v(id, delta) WHERE accounts.id = v.id AND accounts.balance + v.delta >= 0"
+		if qs[1] != wantUpd {
+			t.Fatalf("query[1] mismatch:\ngot:  %s\nwant: %s", qs[1], wantUpd)
+		}
+		wantIns := "INSERT INTO transfers (source_id, dest_id, amount) VALUES (1,2,30),(2,1,50)"
+		if qs[2] != wantIns {
+			t.Fatalf("query[2] mismatch:\ngot:  %s\nwant: %s", qs[2], wantIns)
+		}
+		if qs[3] != "COMMIT" {
+			t.Fatalf("query[3] = %q, want COMMIT", qs[3])
+		}
+		for _, q := range qs {
+			if strings.Contains(q, "FOR UPDATE") {
+				t.Fatalf("fast path must not run SELECT ... FOR UPDATE, saw %q", q)
+			}
+		}
+		bals := getBalances()
+		if bals[1] != 120 || bals[2] != 80 || bals[1]+bals[2] != 200 {
+			t.Fatalf("expected conserved balances {1:120, 2:80}, got %v", bals)
+		}
+	})
+
+	t.Run("overdraft_rollback_and_fallback", func(t *testing.T) {
+		addr, getQueries, getBalances, stop := newStatefulServer(t, map[uint64]int64{1: 100, 2: 50}, false, nil)
+		defer stop()
+
+		// Net deltas: 1: +170, 2: -170 (acct 2 only has 50 -> guarded UPDATE updates 1 of 2 rows).
+		batch := []transfer{
+			{src: 1, dst: 2, amt: 30},
+			{src: 2, dst: 1, amt: 200},
+		}
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+		if err != nil || ambig || comp != 1 || rej != 1 {
+			t.Fatalf("got (comp=%d rej=%d ambig=%v err=%v), want (1, 1, false, nil)", comp, rej, ambig, err)
+		}
+		if len(mask) != 2 || !mask[0] || mask[1] {
+			t.Fatalf("unexpected acceptedMask %v, want [true false]", mask)
+		}
+		qs := getQueries()
+		if len(qs) != 7 {
+			t.Fatalf("expected 7 queries (BEGIN, guarded UPDATE, ROLLBACK, BEGIN, SELECT FOR UPDATE, UPDATE+INSERT, COMMIT), got %d: %v", len(qs), qs)
+		}
+		if qs[0] != "BEGIN" || !strings.Contains(qs[1], "AND accounts.balance + v.delta >= 0") || qs[2] != "ROLLBACK" {
+			t.Fatalf("expected immediate ROLLBACK after partial guarded UPDATE, got first 3 queries: %v", qs[:3])
+		}
+		if qs[3] != "BEGIN" || !strings.Contains(qs[4], "FOR UPDATE") || !strings.Contains(qs[5], "INSERT INTO transfers") || qs[6] != "COMMIT" {
+			t.Fatalf("unexpected fallback queries: %v", qs[3:])
+		}
+		bals := getBalances()
+		if bals[1] != 70 || bals[2] != 80 || bals[1]+bals[2] != 150 {
+			t.Fatalf("expected conserved balances {1:70, 2:80}, got %v", bals)
+		}
+	})
+
+	t.Run("commit_40001_rollback_and_fallback", func(t *testing.T) {
+		// Initially {1:100, 2:200} passes guarded UPDATE (1:+170, 2:-170).
+		// On first COMMIT, a concurrent tx drains acct 2 by 150 (simulated) and returns 40001.
+		// Fallback re-reads {1:250, 2:50}, rejects tx 2 (2->1 amt 200), commits tx 1 (1->2 amt 30).
+		addr, getQueries, getBalances, stop := newStatefulServer(
+			t,
+			map[uint64]int64{1: 100, 2: 200},
+			true,
+			map[uint64]int64{1: 150, 2: -150},
+		)
+		defer stop()
+
+		batch := []transfer{
+			{src: 1, dst: 2, amt: 30},
+			{src: 2, dst: 1, amt: 200},
+		}
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+		if err != nil || ambig || comp != 1 || rej != 1 {
+			t.Fatalf("got (comp=%d rej=%d ambig=%v err=%v), want (1, 1, false, nil)", comp, rej, ambig, err)
+		}
+		if len(mask) != 2 || !mask[0] || mask[1] {
+			t.Fatalf("unexpected acceptedMask %v, want [true false]", mask)
+		}
+		qs := getQueries()
+		if len(qs) != 9 {
+			t.Fatalf("expected 9 queries (guarded tx + 40001 ROLLBACK + fallback tx), got %d: %v", len(qs), qs)
+		}
+		if qs[0] != "BEGIN" || !strings.Contains(qs[1], "AND accounts.balance + v.delta >= 0") || !strings.HasPrefix(qs[2], "INSERT INTO transfers") || qs[3] != "COMMIT" || qs[4] != "ROLLBACK" {
+			t.Fatalf("unexpected guarded+40001 rollback sequence: %v", qs[:5])
+		}
+		if qs[5] != "BEGIN" || !strings.Contains(qs[6], "FOR UPDATE") || !strings.Contains(qs[7], "INSERT INTO transfers") || qs[8] != "COMMIT" {
+			t.Fatalf("unexpected fallback sequence: %v", qs[5:])
+		}
+		bals := getBalances()
+		if bals[1] != 220 || bals[2] != 80 || bals[1]+bals[2] != 300 {
+			t.Fatalf("expected conserved balances {1:220, 2:80}, got %v", bals)
+		}
+	})
+
+	t.Run("batcher_wiring_guarded_rebase", func(t *testing.T) {
+		addr, _, getBalances, stop := newStatefulServer(t, map[uint64]int64{1: 100, 2: 50}, false, nil)
+		defer stop()
+
+		metrics, measure, _, getErr := newTestBatcherState()
+		measure.Store(true)
+		b := newMicroBatcher(batcherConfig{
+			poolConns:     1,
+			batchSize:     2,
+			maxCallers:    2,
+			linger:        0,
+			checkBalances: true,
+			dial: func() (*pgConn, error) {
+				return dialPG(addr, "postgres", "postgres")
+			},
+			runBatch: func(c *pgConn, batch []transfer, _ bool) (uint64, uint64, []bool, bool, error) {
+				return runGuardedRebaseBatchWithMask(c, batch)
+			},
+			metrics: metrics,
+		})
+		reqs := []*batchReq{
+			{tx: transfer{src: 1, dst: 2, amt: 30}, done: make(chan struct{}, 1)},
+			{tx: transfer{src: 2, dst: 1, amt: 200}, done: make(chan struct{}, 1)},
+		}
+		b.q <- reqs[0]
+		b.q <- reqs[1]
+
+		stopFlushers := startBatcherFlushers(b)
+		<-reqs[0].done
+		<-reqs[1].done
+		stopFlushers()
+
+		if errStr := getErr(); errStr != "" {
+			t.Fatalf("unexpected batcher error: %s", errStr)
+		}
+		if reqs[0].outcome != outcomeCompleted || reqs[1].outcome != outcomeRejected {
+			t.Fatalf("unexpected outcomes: req0=%d req1=%d, want completed/rejected", reqs[0].outcome, reqs[1].outcome)
+		}
+		if metrics.completed.Load() != 1 || metrics.rejected.Load() != 1 || metrics.failed.Load() != 0 {
+			t.Fatalf("unexpected metrics: comp=%d rej=%d fail=%d",
+				metrics.completed.Load(), metrics.rejected.Load(), metrics.failed.Load())
+		}
+		bals := getBalances()
+		if bals[1] != 70 || bals[2] != 80 || bals[1]+bals[2] != 150 {
+			t.Fatalf("expected conserved balances {1:70, 2:80}, got %v", bals)
+		}
+	})
+
+	t.Run("zero_net_delta_falls_back", func(t *testing.T) {
+		addr, getQueries, getBalances, stop := newStatefulServer(t, map[uint64]int64{1: 0, 2: 0}, false, nil)
+		defer stop()
+
+		batch := []transfer{
+			{src: 1, dst: 2, amt: 50},
+			{src: 2, dst: 1, amt: 50},
+		}
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+		if err != nil || ambig || comp != 0 || rej != 2 {
+			t.Fatalf("got (comp=%d rej=%d ambig=%v err=%v), want (0, 2, false, nil)", comp, rej, ambig, err)
+		}
+		if len(mask) != 2 || mask[0] || mask[1] {
+			t.Fatalf("unexpected mask %v, want [false false]", mask)
+		}
+		qs := getQueries()
+		if len(qs) != 3 || qs[0] != "BEGIN" || !strings.Contains(qs[1], "FOR UPDATE") || qs[2] != "COMMIT" {
+			t.Fatalf("expected zero-net-delta fallback (BEGIN, SELECT FOR UPDATE, COMMIT), got %v", qs)
+		}
+		bals := getBalances()
+		if bals[1] != 0 || bals[2] != 0 {
+			t.Fatalf("expected unchanged zero balances, got %v", bals)
+		}
+	})
 }
