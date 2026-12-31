@@ -5464,3 +5464,51 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
 - **Block totals:**
   - `json`: **`543.50s`** (`commitActiveExplicitTx` `220.88s = 40.64%`, `commitNativePlanObserved` `217.56s = 40.03%`, `finishInFlight` `1.35s = 0.25%`).
   - `template-v1`: **`432.77s`** (`runtime.selectgo` `209.32s = 48.37%`, `runtime.chanrecv1` `166.42s = 38.46%`).
+
+## 40. Wave 33 OLTP Breakout — Alternating A/B (`#2246`, `tree-db/treedb@38ae1b09`, Exclusive `host111`)
+
+Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; durable local TCP loopback, `-default-engine document`, explicit `-format json` / `-format template-v1`, `-num-accounts 100000`, `-zipf 1.0`, `-warmup-secs 5 -test-secs 10`, `-check-balances=true -guarded-rebase=true`). Raw JSONs and `.pprof` files live locally under `results/q6_w33/host111/` (untracked; `0` files staged under `results/`). *(Stage 2 10-core Intel `host171` reference check was skipped because `host171` was `3/3` busy with peer `-race` leases during closeout; no `host171` numbers are mixed into the tables below.)*
+
+- **Merged `tree-db/treedb` Wave 33 PRs (4/4 Round 1, `main@38ae1b09ad4fd38fc20fac86f0ab58919b380a29`):**
+  - `W33-1` (`#2247` / PR `#2252` → `55c02509`): `PlanCompositeMutationPayloadTrusted` + `EncodeCompositeMutationPayloadTrustedTo` (strictly non-columnar `Raw|S2|Zstd|MinLZ`, excluding `BSONColumnar*`).
+  - `W33-4` (`#2250` / PR `#2256` → `f680a4c8`): `compileSimpleIntGuardsDirect` + lazy aliased `guardForRow` + `map[int64]struct{}` `valuesHasDuplicateJoinKeys` + same-shape `opsHaveNarrowSignedIntInc`/`isDeltaRebaseOpsEligible` checks.
+  - `W33-3` (`#2249` / PR `#2258` → `dd15d375`): `87.5%`-headroom-guarded `tryReserveKeyVerSlots` + per-shard `(cachedCol, cachedMap)` cache + `m = nil` eviction invalidation.
+  - `W33-2` (`#2248` / PR `#2259` → `38ae1b09`): stack binary-heap k-way primary merge in `prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc` with `sortAndCompactFallback`.
+  - Consolidated deferred `P2`/Minor follow-ups: `tree-db/treedb#2253`. Pre-existing out-of-scope bug filed: `tree-db/treedb#2257`.
+- **Binary SHA-256 digests (`results/q6_w33/host111/binaries.sha256`):**
+  - `treedb-pgwire-w32` (`51e0366c`): `702ee996a8c694349172fd3b560c6c8d220d2df9c6a7e870b1b25100c25f38f0`
+  - `treedb-pgwire-w33` (`38ae1b09`): `827e547467e8e7f186740557d754f6cddb51fcf7e00339c5899890193b7ce8fe`
+  - `pgwire-pipeline-bench` (`407e6057`): `5abd48d4012f6b31b4d9d2c7ddecdf1d6fdadede292fa76cfe3dae55b8990b3c`
+
+### 40a. Alternating Uninstrumented A/B Matrix (`host111`, `bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w32_json_100M_c1_b4096` (`100M`, `json`) | 223,232.0 | 4,096.00 | 2,232,320 / 0 (`0.00%`, `0.0000%`) | 16.72 / 36.95 / 40.12 | 16.72 / 36.95 / 40.12 | 88,882,637 |
+| `w33_json_100M_c1_b4096` (`100M`, `json`) | **245,760.0** (`+10.1%`) | 4,096.00 | 2,457,600 / 0 (`0.00%`, `0.0000%`) | 15.01 / 34.99 / 41.96 | 15.01 / 34.99 / 41.96 | 87,670,684 |
+| `w33_json_100M_c1_b4096_diag` (`100M`, `json`, pprof) | **246,101.3** | 4,096.00 | 2,953,216 / 0 (`0.00%`, `0.0000%`) | 14.95 / 35.73 / 46.72 | 14.95 / 35.73 / 46.72 | 86,290,253 |
+| `w32_json_100M_p16_b128_c4096` (`100M`, `json`) | 291,673.6 | 128.00 | 2,916,736 / 0 (`0.00%`, `0.0000%`) | 13.31 / 34.88 / 42.87 | 6.46 / 23.79 / 32.18 | 84,815,164 |
+| `w33_json_100M_p16_b128_c4096` (`100M`, `json`) | **309,337.6** (`+6.1%`) | 128.00 | 3,093,376 / 0 (`0.00%`, `0.0000%`) | 12.48 / 35.22 / 55.58 | 6.05 / 24.07 / 43.88 | 85,273,171 |
+| `w32_json_100M_p32_b256_c8192` (`100M`, `json`) | 314,852.9 | 248.52 | 3,148,529 / 0 (`0.00%`, `0.0000%`) | 25.49 / 57.75 / 95.43 | 23.89 / 56.30 / 94.89 | 84,238,642 |
+| `w33_json_100M_p32_b256_c8192` (`100M`, `json`) | **342,412.8** (`+8.8%`) | 247.96 | 3,424,128 / 0 (`0.00%`, `0.0000%`) | 23.98 / 48.75 / 79.89 | 22.36 / 46.46 / 78.41 | 82,107,182 |
+| `w33_json_100M_p32_b256_diag` (`100M`, `json`, pprof) | **349,259.2** | 248.91 | 4,191,110 / 0 (`0.00%`, `0.0000%`) | 23.76 / 48.58 / 75.49 | 22.15 / 45.38 / 73.28 | 80,396,599 |
+| `w32_json_100M_p64_b256_c16384` (`100M`, `json`) | 288,313.2 | 248.87 | 2,883,132 / 0 (`0.00%`, `0.0000%`) | 53.22 / 118.29 / 599.48 | 50.77 / 112.41 / 597.91 | 85,769,176 |
+| `w33_json_100M_p64_b256_c16384` (`100M`, `json`) | **289,224.2** (`+0.3%`) | 250.37 | 2,892,242 / 0 (`0.00%`, `0.0000%`) | 49.58 / 308.47 / 421.49 | 47.04 / 304.66 / 419.93 | 85,875,998 |
+| `w32_tv1_100M_p32_b256_c8192` (`100M`, `tv1`) | 225,090.7 | 248.80 | 2,250,907 / 0 (`0.00%`, `0.0000%`) | 36.44 / 64.09 / 228.25 | 34.80 / 61.75 / 213.91 | 89,580,375 |
+| `w33_tv1_100M_p32_b256_c8192` (`100M`, `tv1`) | **235,667.9** (`+4.7%`) | 248.25 | 2,356,679 / 0 (`0.00%`, `0.0000%`) | 34.34 / 70.50 / 143.19 | 32.67 / 67.51 / 141.98 | 87,473,982 |
+| `w32_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | 180,764.6 | 165.35 | 1,795,875 / 11,771 (`0.65%`, `0.6512%`) | 20.04 / 58.25 / 92.12 | 18.15 / 57.34 / 90.63 | 3,863 |
+| `w33_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | **184,318.1** (`+2.0%`) | 164.76 | 1,831,406 / 11,775 (`0.64%`, `0.6388%`) | 18.88 / 59.21 / 104.53 | 17.16 / 58.21 / 104.23 | 2,826 |
+
+### 40b. Wave 33 Diagnostic `pprof` Activation Proofs (`host111`, 5s CPU / Mutex / Block)
+
+- **CPU totals:**
+  - `p=32` (`w33_json_100M_p32_b256_diag`, `349,259.2 TPS`): **`31.03s / 5s` = `6.21` active cores** (`620.57%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`5.51%`), `zstd.(*fastEncoder).EncodeNoHist` (`4.35%` flat / `4.64%` cum), `runtime.memclrNoHeapPointers` (`4.29%`), `aeshashbody` (`4.06%`), `runtime.memmove` (`2.38%`), `cmpbody` (`2.16%`), `cowbtree.searchStringBytesWithSkip` (`2.06%` flat / `3.87%` cum), `runtime.scanObject` (`1.90%` flat / `6.99%` cum).
+  - `c=1` (`w33_json_100M_c1_b4096_diag`, `246,101.3 TPS`): **`6.05s / 5s` = `1.21` active cores** (`120.94%`).
+- **`W33-1` (`#2252`):** `PlanCompositeMutationPayload` + `EncodeCompositeMutationPayloadTo` = **`0.00s` (`0` samples, PASS `<= 0.05s`)**.
+- **`W33-2` (`#2259`):** `slices.SortFunc` inside `prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc` = **`0.00s` (`0` samples, PASS `<= 0.02s`)**; the sole `0.05s` `slices.SortFunc[[]int]` sample is in `acquireRebaseLocksForCommitLockedMode`. `sortAndCompact` = `0.00s`.
+- **`W33-3` (`#2258`):** `tryReserveKeyVerSlot` = **`0.00s` (`0` samples, PASS `<= 0.02s`)**; `finishInFlight` `1.60s` (`5.16%`), `recordCommittedKeyInLockedShardFast` `0.76s` (`2.45%`).
+- **`W33-4` (`#2256`):**
+  - `p=32`: `substFromColsWithRowLiterals` `0.00s`, `compileSimpleIntGuardsForRows` `0.00s`, `hasDuplicateTargetIDs` `0.00s`, `opsHaveNarrowSignedIntInc` `0.00s`, `isDeltaRebaseOpsEligible` `0.01s` (`PASS <= 0.02s`).
+  - `c=1`: all 5 symbols = **`0.00s` (`0` samples, PASS)**.
+- **Mutex (`p=32`):** **`5.62s`** total (`5,618.54ms`, down from Wave 32 `6.70s`); `executeNativeCOWFlatCombinerGroup` cum **`0.39s`** (`388.52ms`, `6.91%`).
+- **Block (`p=32`):** **`560.15s`** total (`runtime.selectgo` `309.21s = 55.20%`, `runtime.chanrecv1` `180.53s = 32.23%`, `sync.(*Cond).Wait` `55.27s = 9.87%`, `runtime.chanrecv2` `9.48s = 1.69%`).
