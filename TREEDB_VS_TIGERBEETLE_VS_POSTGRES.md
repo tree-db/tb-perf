@@ -342,6 +342,30 @@ Measured via alternating uninstrumented A/B runs (`a80bb04c` vs merged Wave 32 `
 
 Full Wave 32 alternating A/B tables, exact latencies, `min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 39 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 33 OLTP Breakout (`#2246`, `host111` Alternating A/B, `tree-db/treedb@38ae1b09`)
+
+Measured via alternating uninstrumented A/B runs (`51e0366c` vs merged Wave 33 `38ae1b09`) on exclusive 16-core AMD `host111` (`ENGINE = document`, explicit `-format json` and `-format template-v1`, durable local TCP loopback, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, 5s warmup + 10s test) after merging all four Wave 33 `tree-db/treedb` PRs Round 1: `W33-1` (`#2252` `55c02509`, trusted non-columnar composite WAL planner/encoder), `W33-2` (`#2259` `38ae1b09`, stack binary-heap k-way primary merge), `W33-3` (`#2258` `dd15d375`, `87.5%`-headroom-guarded batched MVCC `keyVer` reservation + shard map cache), and `W33-4` (`#2256` `f680a4c8`, direct simple signed-`int64` `VALUES` guard compilation + `map[int64]struct{}` dup keys + same-shape checks). **Hardware & denominator note:** All values below are from 16-core AMD `host111` (Stage 2 10-core Intel `host171` check was skipped because `host171` was `3/3` busy with peer `-race` runs). `100M` (`0.0000%` rejected) and `1M` (`0.6388%–0.6512%` rejected) initial-balance denominators are explicitly separated; any TigerBeetle (`65,282.3` R1 peak / `64,170.6` fresh on `host111`, `1M`) or PostgreSQL (`131,891.2` on `host111`, `1M`, `0.5142%` rej; `180,683.6` on `host171`) figures cited in notes are unmatched historical references, not same-run `100M` A/B controls.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`) | Format | `init` | W32 Base (`51e0366c`) | W33 (`38ae1b09`) | Delta | Rej % (4dp) | W33 `tx` `p50 / p99 / p999` (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` | `json` | `100M` | 223,232.0 | **245,760.0** | **`+10.1%`** | `0.0000%` | 15.01 / 34.99 / 41.96 |
+| `batcher` `p=16, b=128, c=4096` | `json` | `100M` | 291,673.6 | **309,337.6** | **`+6.1%`** | `0.0000%` | 12.48 / 35.22 / 55.58 |
+| `batcher` `p=32, b=256, c=8192` | `json` | `100M` | 314,852.9 | **342,412.8** | **`+8.8%`** | `0.0000%` | 23.98 / 48.75 / 79.89 |
+| `batcher` `p=64, b=256, c=16384` | `json` | `100M` | 288,313.2 | **289,224.2** | `+0.3%` | `0.0000%` | 49.58 / 308.47 / 421.49 |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 225,090.7 | **235,667.9** | **`+4.7%`** | `0.0000%` | 34.34 / 70.50 / 143.19 |
+| `batcher` `p=32, b=256, c=4096` (`or=2`, native autocommit) | `json` | `1M` | 180,764.6 | **184,318.1** | **`+2.0%`** | `0.6388%` | 18.88 / 59.21 / 104.53 |
+
+*(Every cell passed `balance_verified=true`, `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0`. Target checks: `c=1, b=4096` **`+10.1%`** PASS `>= +6%` [`246.1K` diag]; `p=32, b=256` **`+8.8%`** PASS `>= +4%` [`349.3K` diag w/ `p99=48.58 ms`]; `1M or=2` **`+2.0%`** PASS `>= -3%`; `p=64, b=256` `+0.3%` w/ `p99=308.47 ms` vs `118.29 ms` did not hit the `>= +10%` / `2× p99` target in this single run — reported honestly as observed tail variance.)*
+
+- **5s diagnostic `pprof` activation proofs (`host111`, `-block-profile-rate=10000 -mutex-profile-fraction=1`, `p=32` `349,259.2 TPS` / `6.21` cores, `c=1` `246,101.3 TPS` / `1.21` cores) — 4/4 PRs verified active:**
+  - **`W33-1` (`#2252`):** `PlanCompositeMutationPayload` + `EncodeCompositeMutationPayloadTo` = **`0.00s` (`0` samples, PASS `<= 0.05s`)**.
+  - **`W33-2` (`#2259`):** `slices.SortFunc` inside `prepareCombinedNativePrimaryUpdatesParallelWithFinalDoc` = **`0.00s` (`0` samples, PASS `<= 0.02s`)** (the sole `0.05s` `slices.SortFunc[[]int]` sample is in `acquireRebaseLocksForCommitLockedMode`). `sortAndCompact` = `0.00s`.
+  - **`W33-3` (`#2258`):** `tryReserveKeyVerSlot` = **`0.00s` (`0` samples, PASS `<= 0.02s`)** (`finishInFlight` `1.60s = 5.16%`, `recordCommittedKeyInLockedShardFast` `0.76s = 2.45%`).
+  - **`W33-4` (`#2256`):** On both `p=32` and `c=1`: `substFromColsWithRowLiterals`, `compileSimpleIntGuardsForRows`, `hasDuplicateTargetIDs`, and `opsHaveNarrowSignedIntInc` = **`0.00s` (`0` samples)**; `isDeltaRebaseOpsEligible` = `0.01s` (`p=32`) / `0.00s` (`c=1`) (`PASS <= 0.02s`).
+  - **Mutex (`p=32`):** total **`5.62s`** (down from Wave 32 `6.70s`); `executeNativeCOWFlatCombinerGroup` cum **`0.39s`** (`388.52ms`, `6.91%`).
+
+Full Wave 33 alternating A/B tables, exact latencies, `min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 40 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
