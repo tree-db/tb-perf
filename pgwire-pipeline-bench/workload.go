@@ -195,7 +195,7 @@ func planBatch(batch []transfer, balances map[uint64]int64) (planBatchResult, er
 	return res, nil
 }
 
-func buildSelectInSQL(ids []uint64) string {
+func buildSelectInSQLWithLock(ids []uint64, forUpdate bool) string {
 	var sb strings.Builder
 	sb.Grow(64 + len(ids)*10)
 	sb.WriteString("SELECT id, balance FROM accounts WHERE id IN (")
@@ -205,8 +205,20 @@ func buildSelectInSQL(ids []uint64) string {
 		}
 		sb.WriteString(strconv.FormatUint(id, 10))
 	}
-	sb.WriteString(") ORDER BY id FOR UPDATE")
+	if forUpdate {
+		sb.WriteString(") ORDER BY id FOR UPDATE")
+	} else {
+		sb.WriteString(") ORDER BY id")
+	}
 	return sb.String()
+}
+
+func buildSelectInSQL(ids []uint64) string {
+	return buildSelectInSQLWithLock(ids, true)
+}
+
+func buildSelectInNoLockSQL(ids []uint64) string {
+	return buildSelectInSQLWithLock(ids, false)
 }
 
 // coalesceBatchDeltas aggregates net balance deltas per touched account across batch
