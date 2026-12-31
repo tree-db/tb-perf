@@ -5238,3 +5238,60 @@ Exclusive bare-metal `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVM
 - **Guarded-rebase `-mode=batcher` multi-core path:** **`94,030.9 TPS`** (`doc_json p4 c=1024`, `95,612.8` pprof — **`+20.8%` faster than `FOR UPDATE`** `77,870.3`), `88,925.2 TPS` (`row p4 c=1024`, **`+18.9%` faster than `FOR UPDATE`** `74,779.0`), `0` `failed`, `0` `40001`, `100%` ledger conservation.
 - **Next allocation targets (beyond `#2038`, `%` of total `alloc_space` at `9aa56909`):** `sql.extractSchemaTupleFromTxDoc` (`13.4%–16.1%` `cum` across all 5 guarded-rebase profiles), `nativeJSONLogicalGroup.LookupPrimaryDoc` (`9.95%–13.86%` flat on `p16/p32`; `4.89%` on `p4_b1024`), and `newRowFieldProjectorWithBounds` (`6.25%–7.94%` `cum` across all 5 guarded-rebase profiles).
 - **Pre-existing bug filed:** [tree-db/treedb#2169](https://github.com/tree-db/treedb/issues/2169) (autocommit `UPDATE ... FROM` lost update); follow-up non-blocking items in `#2141`, `#2151`, `#2152`, `#2163`.
+
+---
+
+## 36. Wave 29 Central-Lock Breakout (`#2183`, `tree-db/treedb@c4119149`, Exclusive `host171`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64) under compute lease `clease_6f94d28f5bab108d` (`results/wave29_central_lock_breakout/`, untracked). All runs used durable TCP loopback, `-default-engine document` (`document/json`), `-durability durable`, `-num-accounts 100000`, `-zipf 1.0`, `-warmup-secs 3 -test-secs 10`, `-check-balances=true`.
+
+- **Merged `tree-db/treedb` Wave 29 PRs (`main@c41191499d2584c255db383608b46acd665bd63c`):**
+  - `L1` (`#2184` / PR `#2192` → `8c5e453732bcf2d92344988bdf6355e94a1c637f`): 1-shard-at-a-time MVCC commit/`finishInFlight` + batched Step 3.
+  - `L2` (`#2185` / PR `#2194` → `4735aa522fd26084e83f75dc675dcdaf0d192676`): `serialReserveBlockSize = 65536` with 50% runway, per-column `SMALLSERIAL`/`SERIAL` bounds, handoff ordering, batch reserve.
+  - `L3` (`#2186` / PR `#2197` → `c41191499d2584c255db383608b46acd665bd63c`): `PointChangedIn` cold-key skip, 7→2 maps, `MaxRetainCap=4096`.
+  - `L4` (`#2187` / PR `#2196` → `52c66f7ac562c7405a10eedfb05bde3949387278`): parallel `sortAndCompact`, `RebaseWavePoint` entry cache, bounded standalone multi-table prepare.
+  - `L5` (`#2188` / PR `#2193` → `d4b2314fb505ad7f903744219ef1127398add450`): `4.08×` faster `MultiRunWave` (`506.6–509.5 µs` → `124.5–125.8 µs/op`).
+  - `L6` (`#2189` / PR `#2191` → `9fa6671dcf09e08d45fd0d6ea2c461bd787cc2b9`): `-block-profile-rate` and `-mutex-profile-fraction` diagnostic flags.
+- **Binary SHA-256 digests (`binaries.sha256` / `binaries_v2.sha256`):**
+  - `treedb-pgwire` (`c4119149`): `cf632a088f1d691428c1f3c3097da6c5b4a0a50581faa0b0b8ee0e93efb7ca91`
+  - `pgwire-pipeline-bench` `v1` (autocommit `SELECT`): `0c67f5449af8cec6a3c49eb6620aaf162b907f91320bfb15e4f90fd78ea1c831`
+  - `pgwire-pipeline-bench` `v2` (`BEGIN READ ONLY; SELECT ...; ROLLBACK`): `98070e9b9838e24d06a71859ba9d1d67028963174f54bac9375b78479d243b40`
+
+### 36a. `100M` Balance, `FOR UPDATE` Single-Conn, & `1-tx` Guardrail (`v1`, `bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w29_100M_p4_b256_c4096` | **164,070.4** | 256.00 | 1,640,704 / 0 (`0.00%`, `0.0000%`) | 23.96 / 42.49 / 53.58 | 5.34 / 16.17 / 24.58 | 92,845,309 |
+| `w29_100M_p16_b128_c4096` | **200,908.8** | 128.00 | 2,009,088 / 0 (`0.00%`, `0.0000%`) | 20.79 / 41.63 / 55.60 | 10.50 / 24.99 / 42.66 | 91,554,165 |
+| `w29_100M_p32_b128_c4096` | **199,391.7** | 123.34 | 1,993,917 / 0 (`0.00%`, `0.0000%`) | 19.70 / 45.10 / 87.88 | 18.27 / 43.45 / 86.79 | 91,192,399 |
+| `w29_100M_p32_b256_c8192` | **225,956.0** | 236.28 | 2,259,560 / 0 (`0.00%`, `0.0000%`) | 30.99 / 111.70 / 205.49 | 27.38 / 107.50 / 199.27 | 90,058,363 |
+| `w29_100M_p32_b256_diag` | **222,742.0** | 236.33 | 2,227,420 / 0 (`0.00%`, `0.0000%`) | 31.56 / 115.38 / 201.44 | 27.92 / 111.28 / 189.73 | 90,660,098 |
+| `w29_100M_gr_val_c1_b4096` | **126,156.8** | 4,096.00 | 1,261,568 / 0 (`0.00%`, `0.0000%`) | 30.94 / 46.86 / 54.06 | 30.94 / 46.86 / 54.06 | 94,604,508 |
+| `w29_1M_val_c1_b4096` (`FOR UPDATE`) | **119,603.2** | 4,096.00 | 1,190,091 / 5,941 (`0.50%`, `0.4967%`) | 32.86 / 47.29 / 53.77 | 32.86 / 47.29 / 53.77 | — |
+| `w29_1M_1tx_c64` | **17,010.9** | 1.00 | 170,109 / 0 (`0.00%`, `0.0000%`) | 1.74 / 21.11 / 40.20 | 1.74 / 21.11 / 40.20 | — |
+
+### 36b. `1M` Optimistic Overdraft Retry: `v1` (Autocommit Scan Bug) vs `v2` (`BEGIN READ ONLY; ...; ROLLBACK`)
+
+Root cause caught by `w29_1M_p32_b256_diag.cpu.pprof`: standalone autocommit `SELECT id, balance FROM accounts WHERE id IN (...) ORDER BY id` bypassed `sql/txn.go:12439` (`txPKInPointFastPathHits`) and hit `query/planner.go:selectRoute()` → `execParallelProjectedScan` (`43.33s / 50.97s = 85.01%` CPU scanning all 100K rows per retry). Wrapping the non-locking read in `BEGIN READ ONLY; ...; ROLLBACK` reduced `execParallelProjectedScan` to `0.00%` (`executeSelectInTxCoreWithMeta` `0.73s / 25.07s = 2.91%`).
+
+| Cell (`-guarded-rebase=true`, `1M`) | `v1` TPS (Scan Bug) | `v2` TPS (PK-IN Fast Path) | Speedup | `v2` `effB` | `v2` Comp / Rej (`Rej %`, 4dp) | `v2` `tx` `p50 / p99 / p999` (ms) | `v2` `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `p4_b1024_c1024` | 29,543.3 | **87,861.5** | **2.97×** | 202.40 | 873,915 / 4,700 (`0.53%`, `0.5349%`) | 9.70 / 43.07 / 71.22 | 4,401 |
+| `p16_b256_c1024` | 40,051.5 | **88,299.5** | **2.20×** | 101.72 | 878,693 / 4,302 (`0.49%`, `0.4872%`) | 10.23 / 34.56 / 66.49 | 4,108 |
+| `p32_b128_c4096` | 35,926.4 | **95,281.3** | **2.65×** | 123.42 | 947,954 / 4,859 (`0.51%`, `0.5100%`) | 39.88 / 103.67 / 123.51 | 16,081 |
+| `p32_b256_c4096` | 47,908.1 | **97,199.1** | **2.03×** | 139.39 | 967,666 / 4,325 (`0.45%`, `0.4450%`) | 37.71 / 107.59 / 131.19 | 7,727 |
+| `p32_b256_diag` | 51,540.0 | **98,264.4** | **1.91×** | 141.51 | 977,850 / 4,794 (`0.49%`, `0.4879%`) | 37.99 / 106.02 / 134.34 | 13,887 |
+| `gr_val_c1_b4096` | 29,491.2 | **63,897.6** | **2.17×** | 4,096.00 | 635,774 / 3,202 (`0.50%`, `0.5011%`) | 66.72 / 85.52 / 108.60 | 22,121 |
+
+*(All `v2` cells passed `balance_verified=true`, `observed=expected=100,000,000,000`, `failed=0`, `conflict_40001=0`, `ambiguous_commits=0`.)*
+
+### 36c. Wave 29 Diagnostic `pprof` Summary (`-block-profile-rate=10000 -mutex-profile-fraction=1`, 6s CPU)
+
+- **`w29_100M_p32_b256_diag` (`222,742.0 TPS`):**
+  - CPU total: **`39.10s / 6s` = `6.52` active cores** (`651.51%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`6.04%`), `zstd.(*fastEncoder).EncodeNoHist` (`3.27%` flat / `3.68%` cum), `aeshashbody` (`3.17%`). `executeNativeCOWFlatCombinerGroup` cum: **`4.25s` (`10.87%`)**.
+  - Mutex total: **`27.12s`** (down `2.8×` from `75.96s` baseline; `nextSerialValue` / `prefetchMu` gone). Top cum: `commitNativePlanWithJournal` `23.92s` (`88.20%`), `executeNativeCOWFlatCombinerGroup.func14` / `.func1` `21.57s` / `21.61s` (`79.56%` / `79.70%`).
+  - Block total: **`188.60s`**. Top cum: `commitNativePlanObserved` `126.92s` (`67.30%`), `finishInFlight` `1.44s` (`0.76%`).
+- **`w29_1M_v2_p32_b256_diag` (`98,264.4 TPS`):**
+  - CPU total: **`25.07s / 6s` = `4.18` active cores** (`417.53%`). `execParallelProjectedScan`: **`0.00s` (`0.00%`)** (down from `43.33s` / `85.01%` in `v1`). `executeSelectInTxCoreWithMeta`: **`0.73s` (`2.91%`)**.
+  - Mutex total: **`5.81s`**.
+  - Block total: **`258.29s`** (`commitActiveExplicitTx` `154.53s` = `59.83%`).

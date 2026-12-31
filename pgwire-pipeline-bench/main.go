@@ -271,19 +271,24 @@ func runValuesBatchWithMask(c *pgConn, batch []transfer, checkBalances bool) (co
 }
 
 // runOptimisticOverdraftRetry runs after ROLLBACK of a partial guarded UPDATE.
-// It performs a standalone autocommit non-locking SELECT (strictly outside
-// BEGIN and without FOR UPDATE so retry reads do not attach MVCC lock/read
-// dependencies on hot accounts), filters overdrafts via planBatch, and retries
-// the accepted subset with the full guarded UPDATE (preserving 3-col min_dip).
+// It performs a standalone non-locking read wrapped in BEGIN READ ONLY; ...; ROLLBACK
+// (strictly outside the retry write transaction and without FOR UPDATE so retry reads
+// do not attach MVCC lock/read dependencies on hot accounts, while hitting TreeDB's
+// transactional O(|IN|) PK-IN point-lookup fast path instead of autocommit's full-table
+// scan fallback). It then filters overdrafts via planBatch and retries the accepted
+// subset with the full guarded UPDATE (preserving 3-col min_dip).
 // It falls back to SELECT ... FOR UPDATE only if the retry also hits an
 // overdraft, 40001 conflict, or forceFallback.
 func runOptimisticOverdraftRetry(c *pgConn, batch []transfer) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
 	ids := sortedUniqueAccounts(batch)
-	rows, err := c.query(buildSelectInNoLockSQL(ids))
+	qr, err := c.queryDetailed("BEGIN READ ONLY; " + buildSelectInNoLockSQL(ids) + "; ROLLBACK")
 	if err != nil {
+		if !c.broken && (qr.txState == 'T' || qr.txState == 'E') {
+			_, _ = c.query("ROLLBACK")
+		}
 		return 0, 0, nil, false, err
 	}
-	balances, err := parseIDBalanceRows(rows)
+	balances, err := parseIDBalanceRows(qr.rows)
 	if err != nil {
 		return 0, 0, nil, false, err
 	}
