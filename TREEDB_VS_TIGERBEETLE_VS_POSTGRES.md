@@ -318,6 +318,30 @@ Measured via alternating uninstrumented A/B runs (`f11b3726` vs merged Wave 31 `
 
 Full Wave 31 alternating A/B tables, exact latencies, `min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 38 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 32 OLTP Breakout (`#2231`, `host111` Alternating A/B, `tree-db/treedb@51e0366c`)
+
+Measured via alternating uninstrumented A/B runs (`a80bb04c` vs merged Wave 32 `51e0366c`) on exclusive 16-core AMD `host111` (`ENGINE = document`, explicit `-format json` and `-format template-v1`, durable local TCP loopback, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, 5s warmup + 10s test) after merging all four Wave 32 `tree-db/treedb` PRs: `W32-1` (`#2236` `05ead719`, flat-combiner deps/effects budget + retain cap `4096 → 20480`), `W32-2` (`#2237` `20214e1f`, `template-v1` `notNullIncVerified`), `W32-3` (`#2240` `3934650a`, `NativeJSONRead.rangeAbsent` + `StageReadCommittedRebaseBatchIndexedWithPreloadedDocs`), and `W32-4` (`#2243` `51e0366c`, raw-doc capture & parallel ID lookup with pooled `rawChunks`). **Hardware & denominator note:** All values below are from 16-core AMD `host111` (Stage 2 10-core Intel `host171` continuity pass was skipped because `host171` was busy with peer `-race` runs). `100M` (`0.0000%` rejected) and `1M` (`0.57%–0.66%` rejected) initial-balance denominators are explicitly separated; `postgres:16` `c=1, b=4096` same-host `host111` baseline is `131,891.2 TPS` (separate `host171` `postgres:16` reference is `180,683.6 TPS`).
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`) | Format | `init` | W31 Base (`a80bb04c`) | W32 (`51e0366c`) | Delta | Rej % (4dp) | W32 `tx` `p50 / p99 / p999` (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` | `json` | `100M` | 201,523.2 | **223,641.6** | **`+11.0%`** | `0.0000%` | 16.56 / 37.24 / 40.89 |
+| `batcher` `p=16, b=128, c=4096` | `json` | `100M` | 286,566.4 | **294,400.0** | `+2.7%` | `0.0000%` | 13.16 / 35.44 / 42.50 |
+| `batcher` `p=32, b=256, c=8192` | `json` | `100M` | 299,892.3 | **324,135.4** | **`+8.1%`** | `0.0000%` | 25.44 / 50.49 / 59.43 |
+| `batcher` `p=64, b=256, c=16384` | `json` | `100M` | 215,862.1 | **263,943.5** | **`+22.3%`** | `0.0000%` | 52.66 / 268.67 / 764.31 |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 164,436.7 | **228,382.5** | **`+38.9%`** | `0.0000%` | 36.45 / 73.92 / 94.91 |
+| `batcher` `p=32, b=256, c=4096` (`or=2`, native autocommit) | `json` | `1M` | — | **168,865.9** | — | `0.6645%` | 22.00 / 62.87 / 102.12 |
+| `values` `c=1, b=4096` (`or=2`, native autocommit) | `json` | `1M` | — | **140,902.4** | — | `0.5745%` | 28.99 / 44.72 / 52.01 |
+
+*(Every cell passed `balance_verified=true`, `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0`. `host111` gates: `c=1, b=4096` `223.6K` PASS `>= 208K` [`1.70×` same-host `host111` PG16 `131.9K`, `+23.8%` vs separate `host171` PG16 `180.7K`]; `p=32, b=256` `324.1K` & `p99=50.49 ms` PASS `>= 308K & p99 <= 70 ms` [`p99` `2.19×` lower than W31 `110.33 ms`, `4.97×` R1 TB peak `65.3K`]; `template-v1` `228.4K` PASS `>= 225K` [`p99` `3.39×` lower than W31 `250.62 ms`]; `p=64, b=256` `263.9K` `+22.3%` below the `>= 275K` prototype target.)*
+
+- **5s diagnostic `pprof` activation proofs (`host111`, `-block-profile-rate=10000 -mutex-profile-fraction=1`, `json` `315,246.2 TPS` / `6.37` cores, `template-v1` `230,145.8 TPS` / `6.53` cores) — 4/4 PRs verified active:**
+  - **`W32-1`:** `mutex.pprof` total **`6.70s`** on `json` and **`5.16s`** on `template-v1` (PASS `<= 8.0s`). `executeNativeCOWFlatCombinerGroup` cum mutex delay **`0.95s`** (`14.17%`) on `json` and **`0.37s`** (`7.25%`) on `template-v1` (`PASS <= 2.0s`; `cow.writerMu` inlines under `sync.(*Mutex).Unlock`).
+  - **`W32-2`:** `extractSchemaTupleFromTxDoc` = **`0.00s` (`0` samples, PASS `<= 0.05s`)** on `template-v1` (`extractTemplateV1` `0.46s = 1.41%`).
+  - **`W32-3`:** `Transaction.InsertBatch` `readFromViewLocked` = **`0.00s` (`0` samples, PASS `<= 0.05s`)** on `json` (`NativeJSONRead.rangeAbsent` `0.04s = 0.13%`).
+  - **`W32-4`:** `StageReadCommittedRebaseBatchIndexedWithPreloadedDocs` → `stageReadCommittedRebaseBatchIndexed` (`1.35s = 4.24%`), `readFromViewLocked` = **`0.00s` (`0` samples, PASS `<= 0.05s`)** on both `json` and `template-v1`.
+
+Full Wave 32 alternating A/B tables, exact latencies, `min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 39 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
