@@ -5512,3 +5512,68 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
   - `c=1`: all 5 symbols = **`0.00s` (`0` samples, PASS)**.
 - **Mutex (`p=32`):** **`5.62s`** total (`5,618.54ms`, down from Wave 32 `6.70s`); `executeNativeCOWFlatCombinerGroup` cum **`0.39s`** (`388.52ms`, `6.91%`).
 - **Block (`p=32`):** **`560.15s`** total (`runtime.selectgo` `309.21s = 55.20%`, `runtime.chanrecv1` `180.53s = 32.23%`, `sync.(*Cond).Wait` `55.27s = 9.87%`, `runtime.chanrecv2` `9.48s = 1.69%`).
+
+## 41. Wave 34 (`tree-db/treedb#2262`, `tb-perf#50` / Q7) — 446.4K TPS on `host111`, 26/26 Zero-Defect, 4/4 `pprof` Proofs
+
+- **Date:** 2026-12-31
+- **Merged `tree-db/treedb` PRs (`38ae1b09` → `efe0ac33`):**
+  - `W34-2` (`#2264` / PR `#2267` → `96ba851d`): inline `[minKey, maxKey]` namespace range summaries on `txnhistory` bulk chunks.
+  - `W34-1` (`#2263` / PR `#2268` → `ed1b9002`): lock-free 64-stripe epoch fast path for `RowLockModeRebaseCommit`.
+  - `W34-3` (`#2265` / PR `#2270` → `03fdd312`): stateless 1-pass flat-JSON guard+inc splice & `NativeConcurrentPointRebaseCombinable`.
+  - `v0.1.26` blocker fix (PR `#2279` → `44ec4c1e`): packed `Transaction` back to `296` bytes (`tx.rowLockTable` reused for fast-epoch, cold fence fields moved to `txnColdState`) and restored `W20` undo-pool coverage.
+  - `W34-4` (`#2266` / PR `#2281` → `efe0ac33`): 8-shard parallel pre-bucketed flat-combiner Step A, exact `combinedEffects` pre-sizing, and `pendingReencodes` `roundupsize` fix.
+- **Harness:** `pgwire-pipeline-bench@dde1cf2` (exclusive 16-core AMD `host111`, `ENGINE=document`, durable local TCP loopback, `100,000` accounts, Zipf `1.0`, `5s` warmup + `10s` A/B test; `12s` diagnostic `pprof` runs separated).
+- **Binary SHA-256 digests (`host111`):**
+  - `treedb-pgwire-w33` (`38ae1b09`): `aec1205ccd385b107fe28031f8d1981d2521b440feb8ed86f1f4dc2f890ccbac`
+  - `treedb-pgwire-w34` (`efe0ac33`): `17f6064fa291a4bf4870d7dd930f068cb5822e206199daec1ed4fbaa4d3c559d`
+  - `pgwire-pipeline-bench` (`dde1cf2`): `fa60190ebe6373195eb91c69b25760da3499511d8e6a80b662614acadd1ef995`
+- **Correctness:** 26/26 cells (Stage 1 + Stage 2 + 2 `diag`) passed `balance_verified=true`, `observed_balance_sum == expected_balance_sum`, `failed=0`, `batches_failed=0`, `conflict_40001=0`, `other_errors=0`, `ambiguous_commits=0` (including `1M or=0` `FOR UPDATE` mix and `1M or=2`).
+
+### 41a. Stage 1 Alternating Uninstrumented A/B + `12s` Diag (`host111`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w33_json_100M_c1_b4096` (`100M`, `json`) | 244,940.8 | 4,096.00 | 2,449,408 / 0 (`0.00%`, `0.0000%`) | 15.03 / 34.02 / 41.40 | 15.03 / 34.02 / 41.40 | 88,926,070 |
+| `w34_json_100M_c1_b4096` (`100M`, `json`) | **263,372.8** | 4,096.00 | 2,633,728 / 0 (`0.00%`, `0.0000%`) | 13.97 / 33.75 / 49.45 | 13.97 / 33.75 / 49.45 | 86,621,015 |
+| `w34_json_100M_c1_b4096_diag` (`100M`, `json`, `12s` pprof) | 238,933.3 | 4,096.00 | 2,867,200 / 0 (`0.00%`, `0.0000%`) | 15.46 / 37.26 / 66.14 | 15.46 / 37.26 / 66.14 | 86,320,988 |
+| `w33_json_100M_p16_b128_c4096` (`100M`, `json`) | 304,064.0 | 128.00 | 3,040,640 / 0 (`0.00%`, `0.0000%`) | 12.49 / 36.62 / 43.64 | 6.07 / 25.09 / 33.36 | 85,093,165 |
+| `w34_json_100M_p16_b128_c4096` (`100M`, `json`) | **367,040.0** | 128.00 | 3,670,400 / 0 (`0.00%`, `0.0000%`) | 10.23 / 30.61 / 36.42 | 4.87 / 21.33 / 29.16 | 82,007,819 |
+| `w33_json_100M_p32_b256_c8192` (`100M`, `json`) | 341,028.6 | 248.31 | 3,410,286 / 0 (`0.00%`, `0.0000%`) | 23.70 / 49.88 / 100.45 | 22.21 / 47.48 / 99.19 | 83,637,532 |
+| `w34_json_100M_p32_b256_c8192` (`100M`, `json`) | **446,446.5** | 248.22 | 4,464,465 / 0 (`0.00%`, `0.0000%`) | 17.81 / 43.58 / 51.27 | 16.20 / 41.77 / 48.72 | 78,102,626 |
+| `w34_json_100M_p32_b256_diag` (`100M`, `json`, `12s` pprof) | 372,293.9 | 247.36 | 4,467,527 / 0 (`0.00%`, `0.0000%`) | 21.18 / 48.02 / 86.70 | 19.53 / 46.18 / 84.44 | 80,001,688 |
+| `w33_json_100M_p64_b256_c16384` (`100M`, `json`) | 319,429.9 | 247.95 | 3,194,299 / 0 (`0.00%`, `0.0000%`) | 48.97 / 108.01 / 182.80 | 46.51 / 104.62 / 160.04 | 84,279,882 |
+| `w34_json_100M_p64_b256_c16384` (`100M`, `json`) | **413,819.7** | 248.57 | 4,138,197 / 0 (`0.00%`, `0.0000%`) | 35.63 / 137.26 / 228.87 | 33.08 / 135.06 / 225.78 | 78,520,183 |
+| `w33_tv1_100M_p32_b256_c8192` (`100M`, `tv1`) | 239,635.2 | 247.81 | 2,396,352 / 0 (`0.00%`, `0.0000%`) | 34.20 / 66.74 / 77.69 | 32.50 / 57.44 / 75.50 | 87,550,365 |
+| `w34_tv1_100M_p32_b256_c8192` (`100M`, `tv1`) | **250,852.2** | 248.94 | 2,508,522 / 0 (`0.00%`, `0.0000%`) | 32.99 / 61.18 / 107.80 | 31.44 / 58.71 / 106.35 | 86,701,092 |
+| `w33_json_1M_p32_b256_c4096_or0` (`1M`, `json`) | 142,365.5 | 149.92 | 1,415,589 / 8,066 (`0.57%`, `0.5666%`) | 27.22 / 65.91 / 82.53 | 26.21 / 65.78 / 81.90 | 4,275 |
+| `w34_json_1M_p32_b256_c4096_or0` (`1M`, `json`) | 140,227.2 | 150.10 | 1,393,781 / 8,491 (`0.61%`, `0.6055%`) | 27.59 / 68.36 / 99.73 | 26.49 / 68.13 / 98.41 | 10,581 |
+| `w33_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | 187,783.3 | 173.68 | 1,867,086 / 10,747 (`0.57%`, `0.5723%`) | 18.82 / 58.01 / 76.58 | 16.94 / 56.80 / 74.88 | 7,678 |
+| `w34_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | 176,626.2 | 184.77 | 1,755,874 / 10,388 (`0.59%`, `0.5881%`) | 20.22 / 62.11 / 79.81 | 18.10 / 60.24 / 78.80 | 3,728 |
+
+### 41b. Stage 2 Reversed-Order Repeat (`host111`, `w34` then `w33`, `10s`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w34_r2_json_100M_c1_b4096` (`100M`, `json`) | **241,254.4** | 4,096.00 | 2,412,544 / 0 (`0.00%`, `0.0000%`) | 15.30 / 35.59 / 47.55 | 15.30 / 35.59 / 47.55 | 87,716,100 |
+| `w33_r2_json_100M_c1_b4096` (`100M`, `json`) | 224,051.2 | 4,096.00 | 2,240,512 / 0 (`0.00%`, `0.0000%`) | 16.61 / 36.57 / 39.18 | 16.61 / 36.57 / 39.18 | 88,649,255 |
+| `w34_r2_json_100M_p32_b256_c8192` (`100M`, `json`) | **423,119.5** | 247.51 | 4,231,195 / 0 (`0.00%`, `0.0000%`) | 18.56 / 48.21 / 132.45 | 16.92 / 45.14 / 127.89 | 80,119,135 |
+| `w33_r2_json_100M_p32_b256_c8192` (`100M`, `json`) | 316,385.5 | 247.93 | 3,163,855 / 0 (`0.00%`, `0.0000%`) | 25.77 / 51.65 / 63.03 | 24.20 / 48.78 / 60.52 | 84,846,051 |
+| `w34_r2_json_100M_p64_b256_c16384` (`100M`, `json`) | **369,185.9** | 248.76 | 3,691,859 / 0 (`0.00%`, `0.0000%`) | 38.20 / 167.85 / 568.75 | 35.72 / 164.95 / 566.87 | 81,713,910 |
+| `w33_r2_json_100M_p64_b256_c16384` (`100M`, `json`) | 275,217.8 | 248.59 | 2,752,178 / 0 (`0.00%`, `0.0000%`) | 48.83 / 331.07 / 766.88 | 46.43 / 328.51 / 740.39 | 86,760,145 |
+| `w34_r2_json_1M_p32_b256_c4096_or0` (`1M`, `json`) | **148,137.8** | 151.69 | 1,473,313 / 8,065 (`0.54%`, `0.5444%`) | 26.39 / 66.85 / 105.68 | 25.61 / 65.41 / 107.80 | 928 |
+| `w33_r2_json_1M_p32_b256_c4096_or0` (`1M`, `json`) | 140,672.6 | 167.03 | 1,398,286 / 8,440 (`0.60%`, `0.6000%`) | 27.79 / 63.93 / 101.59 | 26.69 / 63.95 / 101.24 | 3,314 |
+| `w34_r2_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | 153,679.9 | 183.04 | 1,525,979 / 10,820 (`0.70%`, `0.7041%`) | 23.81 / 83.93 / 98.43 | 21.24 / 82.28 / 99.08 | 885 |
+| `w33_r2_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | 159,471.7 | 186.36 | 1,585,235 / 9,482 (`0.59%`, `0.5946%`) | 19.84 / 78.99 / 814.46 | 18.11 / 74.44 / 755.52 | 1,507 |
+
+### 41c. Wave 34 Diagnostic `pprof` Activation Proofs (`host111`, 5s CPU / Allocs Delta / Mutex / Block)
+
+- **CPU totals:**
+  - `p=32` (`w34_json_100M_p32_b256_diag`, `372,293.9 TPS`): **`29.62s / 5s` = `5.92` active cores** (`592.18%`). Top flat: `runtime.memclrNoHeapPointers` (`5.23%`), `internal/runtime/maps.ctrlGroup.matchH2` (`5.17%`), `aeshashbody` (`4.36%`), `zstd.(*fastEncoder).EncodeNoHist` (`4.22%` flat / `4.56%` cum), `runtime.memmove` (`2.53%`), `cowbtree.searchStringBytesWithSkip` (`2.50%` flat / `4.46%` cum).
+  - `c=1` (`w34_json_100M_c1_b4096_diag`, `238,933.3 TPS`): **`5.63s / 5s` = `1.13` active cores** (`112.55%`).
+- **`W34-1` (`#2268`):** `txnRowLockTable` CPU = **`0.01s`** (`PASS <= 0.05s`).
+- **`W34-2` (`#2267`):** `txnhistory.compareNamespace` = **`0.00s` (`0` samples, PASS `<= 0.02s`)**.
+- **`W34-3` (`#2270`):** `tryApplyCommitRebaseStateless` = **`0.55s` cum** (`PASS > 0.30s`); serial `RebaseWavePoint` = **`0.03s` cum** (`PASS <= 0.05s`).
+- **`W34-4` (`#2281`):** 8-shard Step A (`executeNativeCOWFlatCombinerGroup.func8`) = **`1.47s` cum**; `nativeWaveKeyShard` = **`0.03s`** (`PASS <= 0.10s`); `executeNativeCOWFlatCombinerGroup` flat `allocs` (5s delta) = **`187.94 MB`** (`PASS < 300 MB`).
+- **Allocs delta (`p=32`, 5s window):** **`5,011.23 MB`** total (`commitNativeLocked` flat `1,012.93 MB`, `StageWaveRebasedIntent` `327.54 MB`, `acquireCombinedNativeMuts` `314.20 MB`, `cowbtree.allocItems` `308.56 MB`, `tryEnterFastRebaseCommit` `75.33 MB`).
+- **Mutex (`p=32`):** **`5.09s`** total (down from Wave 33 `5.62s`).
+- **Block (`p=32`):** **`518.65s`** total (`runtime.selectgo` `269.34s = 51.93%`, `sync.(*Cond).Wait` `119.17s = 22.98%`, `runtime.chanrecv1` `115.61s = 22.29%`, `runtime.chanrecv2` `9.14s = 1.76%`).
