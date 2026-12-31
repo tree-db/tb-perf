@@ -39,6 +39,16 @@ func validateGuardedRebaseFlags(mode string, checkBalances, guardedRebase bool) 
 	return nil
 }
 
+func validateOverdraftRetriesFlag(guardedRebase bool, retries int) error {
+	if retries < 0 || retries > 4 {
+		return fmt.Errorf("invalid -overdraft-retries %d: must be in 0..4", retries)
+	}
+	if !guardedRebase && retries != 1 {
+		return fmt.Errorf("invalid -overdraft-retries %d with -guarded-rebase=false: requires -guarded-rebase=true", retries)
+	}
+	return nil
+}
+
 type ledgerStats struct {
 	Count      int64
 	MinBalance int64
@@ -99,6 +109,9 @@ func formatModeLabel(res Result) string {
 	}
 	if res.GuardedRebase {
 		s += " guarded_rebase=true"
+		if res.OverdraftRetries > 0 {
+			s += fmt.Sprintf(" overdraft_retries=%d", res.OverdraftRetries)
+		}
 	}
 	return s
 }
@@ -271,103 +284,112 @@ func runValuesBatchWithMask(c *pgConn, batch []transfer, checkBalances bool) (co
 }
 
 // runOptimisticOverdraftRetry runs after ROLLBACK of a partial guarded UPDATE.
-// It performs a standalone non-locking read wrapped in BEGIN READ ONLY; ...; ROLLBACK
-// (strictly outside the retry write transaction and without FOR UPDATE so retry reads
-// do not attach MVCC lock/read dependencies on hot accounts, while hitting TreeDB's
-// transactional O(|IN|) PK-IN point-lookup fast path instead of autocommit's full-table
-// scan fallback). It then filters overdrafts via planBatch and retries the accepted
-// subset with the full guarded UPDATE (preserving 3-col min_dip).
-// It falls back to SELECT ... FOR UPDATE only if the retry also hits an
-// overdraft, 40001 conflict, or forceFallback.
-func runOptimisticOverdraftRetry(c *pgConn, batch []transfer) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
+// It performs up to maxRetries standalone autocommit non-locking SELECTs
+// (strictly outside BEGIN and without FOR UPDATE so retry reads do not attach
+// MVCC lock/read dependencies on hot accounts, natively hitting TreeDB's
+// RoutePrimaryKeyIn point-lookup route), filters overdrafts against the full
+// original batch via planBatch, and retries the accepted subset with the full
+// guarded UPDATE (preserving 3-col min_dip).
+// It falls back immediately to SELECT ... FOR UPDATE on SQLSTATE 40001,
+// forceFallback, or after maxRetries optimistic attempts still hit overdraft.
+func runOptimisticOverdraftRetry(c *pgConn, batch []transfer, maxRetries int) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
+	if maxRetries <= 0 {
+		return runValuesBatchWithMask(c, batch, true)
+	}
 	ids := sortedUniqueAccounts(batch)
-	qr, err := c.queryDetailed("BEGIN READ ONLY; " + buildSelectInNoLockSQL(ids) + "; ROLLBACK")
-	if err != nil {
-		if !c.broken && (qr.txState == 'T' || qr.txState == 'E') {
-			_, _ = c.query("ROLLBACK")
+	selectSQL := buildSelectInNoLockSQL(ids)
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		qr, qerr := c.queryDetailed(selectSQL)
+		if qerr != nil {
+			if !c.broken && (qr.txState == 'T' || qr.txState == 'E') {
+				_, _ = c.query("ROLLBACK")
+			}
+			return 0, 0, nil, false, qerr
 		}
-		return 0, 0, nil, false, err
-	}
-	balances, err := parseIDBalanceRows(qr.rows)
-	if err != nil {
-		return 0, 0, nil, false, err
-	}
-	plan, err := planBatch(batch, balances)
-	if err != nil {
-		return 0, 0, nil, false, err
-	}
-	if len(plan.accepted) == 0 {
-		return 0, plan.rejected, plan.acceptedMask, false, nil
-	}
-	gd, cerr := coalesceGuardedBatchDeltas(plan.accepted)
-	if cerr != nil {
-		return 0, 0, nil, false, cerr
-	}
-	if gd.forceFallback || len(gd.sortedIDs) == 0 {
-		return runValuesBatchWithMask(c, batch, true)
-	}
-	expectedUpdated := uint64(len(gd.sortedIDs))
-	guardedUpdateSQL := buildGuardedUpdateSQL(gd)
+		balances, perr := parseIDBalanceRows(qr.rows)
+		if perr != nil {
+			return 0, 0, nil, false, perr
+		}
+		plan, perr := planBatch(batch, balances)
+		if perr != nil {
+			return 0, 0, nil, false, perr
+		}
+		if len(plan.accepted) == 0 {
+			return 0, plan.rejected, plan.acceptedMask, false, nil
+		}
+		gd, cerr := coalesceGuardedBatchDeltas(plan.accepted)
+		if cerr != nil {
+			return 0, 0, nil, false, cerr
+		}
+		if gd.forceFallback || len(gd.sortedIDs) == 0 {
+			return runValuesBatchWithMask(c, batch, true)
+		}
+		expectedUpdated := uint64(len(gd.sortedIDs))
+		guardedUpdateSQL := buildGuardedUpdateSQL(gd)
 
-	if _, err = c.query("BEGIN"); err != nil {
-		return 0, 0, nil, false, err
-	}
-	uqr, uerr := c.queryDetailed(guardedUpdateSQL)
-	if uerr != nil {
-		if isServerPGError(uerr) && isConflict40001(uerr) && !c.broken {
+		if _, err = c.query("BEGIN"); err != nil {
+			return 0, 0, nil, false, err
+		}
+		uqr, uerr := c.queryDetailed(guardedUpdateSQL)
+		if uerr != nil {
+			if isServerPGError(uerr) && isConflict40001(uerr) && !c.broken {
+				if _, rerr := c.query("ROLLBACK"); rerr != nil {
+					return 0, 0, nil, false, rerr
+				}
+				return runValuesBatchWithMask(c, batch, true)
+			}
+			return 0, 0, nil, false, uerr
+		}
+		updated, ok := parseUpdateTagCount(uqr.tags)
+		if !ok {
+			if _, rerr := c.query("ROLLBACK"); rerr != nil {
+				return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE missing row count tag (tags=%v) and ROLLBACK failed: %w", uqr.tags, rerr)
+			}
+			return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE missing row count tag (tags=%v)", uqr.tags)
+		}
+		if updated > expectedUpdated {
+			if _, rerr := c.query("ROLLBACK"); rerr != nil {
+				return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE affected %d rows > %d expected and ROLLBACK failed: %w", updated, expectedUpdated, rerr)
+			}
+			return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE affected %d rows > %d expected", updated, expectedUpdated)
+		}
+		if updated < expectedUpdated {
 			if _, rerr := c.query("ROLLBACK"); rerr != nil {
 				return 0, 0, nil, false, rerr
 			}
-			return runValuesBatchWithMask(c, batch, true)
+			continue
 		}
-		return 0, 0, nil, false, uerr
-	}
-	updated, ok := parseUpdateTagCount(uqr.tags)
-	if !ok {
-		if _, rerr := c.query("ROLLBACK"); rerr != nil {
-			return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE missing row count tag (tags=%v) and ROLLBACK failed: %w", uqr.tags, rerr)
+		if _, err = c.query(buildMultiRowInsertSQL(plan.accepted)); err != nil {
+			return 0, 0, nil, false, err
 		}
-		return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE missing row count tag (tags=%v)", uqr.tags)
-	}
-	if updated > expectedUpdated {
-		if _, rerr := c.query("ROLLBACK"); rerr != nil {
-			return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE affected %d rows > %d expected and ROLLBACK failed: %w", updated, expectedUpdated, rerr)
-		}
-		return 0, 0, nil, false, fmt.Errorf("optimistic retry UPDATE affected %d rows > %d expected", updated, expectedUpdated)
-	}
-	if updated < expectedUpdated {
-		if _, rerr := c.query("ROLLBACK"); rerr != nil {
-			return 0, 0, nil, false, rerr
-		}
-		return runValuesBatchWithMask(c, batch, true)
-	}
-	if _, err = c.query(buildMultiRowInsertSQL(plan.accepted)); err != nil {
-		return 0, 0, nil, false, err
-	}
-	if qr, qerr := c.queryDetailed("COMMIT"); qerr != nil {
-		if !isServerPGError(qerr) && hasCommitTag(qr.tags) {
-			return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
-		}
-		if isServerPGError(qerr) && isConflict40001(qerr) && !c.broken {
-			if _, rerr := c.query("ROLLBACK"); rerr != nil {
-				return 0, 0, nil, false, rerr
+		if cqr, cerr := c.queryDetailed("COMMIT"); cerr != nil {
+			if !isServerPGError(cerr) && hasCommitTag(cqr.tags) {
+				return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
 			}
-			return runValuesBatchWithMask(c, batch, true)
+			if isServerPGError(cerr) && isConflict40001(cerr) && !c.broken {
+				if _, rerr := c.query("ROLLBACK"); rerr != nil {
+					return 0, 0, nil, false, rerr
+				}
+				return runValuesBatchWithMask(c, batch, true)
+			}
+			return 0, 0, nil, c.broken && !isServerPGError(cerr), cerr
 		}
-		return 0, 0, nil, c.broken && !isServerPGError(qerr), qerr
+		return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
 	}
-	return uint64(len(plan.accepted)), plan.rejected, plan.acceptedMask, false, nil
+	return runValuesBatchWithMask(c, batch, true)
 }
 
 // runGuardedRebaseBatchWithMask executes a coalesced batch without a preliminary
 // SELECT ... FOR UPDATE round-trip by guarding UPDATE ... FROM (VALUES ...) with
 // accounts.balance + v.delta >= 0 (2-column) or accounts.balance + v.min_dip >= 0
 // (3-column whenever any kept account dips sequentially below its net delta).
-// If updatedRows < len(sortedIDs), it rolls back and runs an autocommit
-// non-locking optimistic retry before falling back to SELECT ... FOR UPDATE.
-// If UPDATE/COMMIT returns server SQLSTATE 40001, it rolls back and falls back
-// to runValuesBatchWithMask(c, batch, true).
+// If updatedRows < len(sortedIDs), it rolls back and runs up to default (1)
+// autocommit non-locking optimistic retry before falling back to SELECT ... FOR UPDATE.
 func runGuardedRebaseBatchWithMask(c *pgConn, batch []transfer) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
+	return runGuardedRebaseBatchWithMaskRetries(c, batch, 1)
+}
+
+func runGuardedRebaseBatchWithMaskRetries(c *pgConn, batch []transfer, overdraftRetries int) (completed, rejected uint64, acceptedMask []bool, ambiguous bool, err error) {
 	if len(batch) == 0 {
 		return 0, 0, nil, false, nil
 	}
@@ -411,7 +433,7 @@ func runGuardedRebaseBatchWithMask(c *pgConn, batch []transfer) (completed, reje
 		if _, rerr := c.query("ROLLBACK"); rerr != nil {
 			return 0, 0, nil, false, rerr
 		}
-		return runOptimisticOverdraftRetry(c, batch)
+		return runOptimisticOverdraftRetry(c, batch, overdraftRetries)
 	}
 	if _, err = c.query(buildMultiRowInsertSQL(batch)); err != nil {
 		return 0, 0, nil, false, err
@@ -551,6 +573,7 @@ func main() {
 	mode := flag.String("mode", modeMultiRow, "Batch mode: multi-row | pipeline | values | batcher")
 	checkBalances := flag.Bool("check-balances", true, "Check source balances with SELECT ... FOR UPDATE before writes (applies to -mode values and -mode batcher)")
 	guardedRebase := flag.Bool("guarded-rebase", false, "Use guarded UPDATE ... WHERE balance + delta >= 0 fast path with rollback + SELECT ... FOR UPDATE fallback on overdraft or 40001 (requires -mode values|batcher and -check-balances=true)")
+	overdraftRetries := flag.Int("overdraft-retries", 1, "Max autocommit non-locking optimistic overdraft retry attempts before SELECT ... FOR UPDATE fallback (0..4, requires -guarded-rebase=true when != 1)")
 	batchSize := flag.Int("batch-size", 64, "Transfers per batched transaction/pipeline")
 	concurrency := flag.Int("concurrency", 4, "Concurrent connections/workers (caller goroutines in -mode batcher)")
 	poolConns := flag.Int("pool-conns", 4, "Persistent backend SQL connections for -mode batcher")
@@ -572,6 +595,10 @@ func main() {
 		os.Exit(1)
 	}
 	if err := validateGuardedRebaseFlags(*mode, *checkBalances, *guardedRebase); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if err := validateOverdraftRetriesFlag(*guardedRebase, *overdraftRetries); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
@@ -695,8 +722,9 @@ func main() {
 	if *mode == modeBatcher {
 		runBatchFn := runValuesBatchWithMask
 		if *guardedRebase {
+			or := *overdraftRetries
 			runBatchFn = func(c *pgConn, batch []transfer, _ bool) (uint64, uint64, []bool, bool, error) {
-				return runGuardedRebaseBatchWithMask(c, batch)
+				return runGuardedRebaseBatchWithMaskRetries(c, batch, or)
 			}
 		}
 		b := newMicroBatcher(batcherConfig{
@@ -824,9 +852,10 @@ func main() {
 		case modeValues:
 			cb := *checkBalances
 			gr := *guardedRebase
+			or := *overdraftRetries
 			runBatch = func(c *pgConn, batch []transfer) (uint64, uint64, bool, error) {
 				if gr {
-					comp, rej, _, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
+					comp, rej, _, ambig, err := runGuardedRebaseBatchWithMaskRetries(c, batch, or)
 					return comp, rej, ambig, err
 				}
 				return runValuesBatch(c, batch, cb)
@@ -1054,11 +1083,16 @@ func main() {
 		batchLingerUSOut = batchLinger.Microseconds()
 	}
 
+	var overdraftRetriesOut int
+	if *guardedRebase {
+		overdraftRetriesOut = *overdraftRetries
+	}
 	res := Result{
 		Label:                *label,
 		Mode:                 *mode,
 		CheckBalances:        computeResultCheckBalances(*mode, *checkBalances),
 		GuardedRebase:        *guardedRebase,
+		OverdraftRetries:     overdraftRetriesOut,
 		Addr:                 *addr,
 		BatchSize:            *batchSize,
 		EffectiveBatchSize:   effectiveBatchSize(comp+rej, bc),

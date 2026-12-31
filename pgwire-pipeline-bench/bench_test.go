@@ -324,6 +324,9 @@ func TestResultCheckBalancesJSONSerialized(t *testing.T) {
 	if got := formatModeLabel(Result{Mode: modeValues, CheckBalances: true, GuardedRebase: true}); got != "values check_balances=true guarded_rebase=true" {
 		t.Fatalf("unexpected formatModeLabel(values+guarded): %q", got)
 	}
+	if got := formatModeLabel(Result{Mode: modeValues, CheckBalances: true, GuardedRebase: true, OverdraftRetries: 2}); got != "values check_balances=true guarded_rebase=true overdraft_retries=2" {
+		t.Fatalf("unexpected formatModeLabel(values+guarded+or2): %q", got)
+	}
 	if got := formatModeLabel(Result{Mode: modeBatcher, CheckBalances: true, GuardedRebase: true, PoolConns: 4, BatchLingerUS: 100}); got != "batcher check_balances=true pool=4 linger=100us guarded_rebase=true" {
 		t.Fatalf("unexpected formatModeLabel(batcher+guarded): %q", got)
 	}
@@ -1024,19 +1027,6 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 				staged = nil
 				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
 				writePGFrame(c, 'Z', []byte{'I'})
-			case strings.HasPrefix(q, "BEGIN READ ONLY; SELECT id, balance") && strings.HasSuffix(q, "; ROLLBACK"):
-				ids := make([]uint64, 0, len(committed))
-				for id := range committed {
-					ids = append(ids, id)
-				}
-				slices.Sort(ids)
-				writePGFrame(c, 'C', []byte("BEGIN\x00"))
-				for _, id := range ids {
-					writePGFrame(c, 'D', encodeDataRow(strconv.FormatUint(id, 10), strconv.FormatInt(committed[id], 10)))
-				}
-				writePGFrame(c, 'C', []byte("SELECT "+strconv.Itoa(len(ids))+"\x00"))
-				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
-				writePGFrame(c, 'Z', []byte{'I'})
 			case strings.HasPrefix(q, "SELECT id, balance"):
 				ids := make([]uint64, 0, len(committed))
 				for id := range committed {
@@ -1047,7 +1037,11 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 					writePGFrame(c, 'D', encodeDataRow(strconv.FormatUint(id, 10), strconv.FormatInt(committed[id], 10)))
 				}
 				writePGFrame(c, 'C', []byte("SELECT "+strconv.Itoa(len(ids))+"\x00"))
-				writePGFrame(c, 'Z', []byte{'T'})
+				if strings.Contains(q, "FOR UPDATE") {
+					writePGFrame(c, 'Z', []byte{'T'})
+				} else {
+					writePGFrame(c, 'Z', []byte{'I'})
+				}
 			case strings.Contains(q, "UPDATE accounts") && strings.Contains(q, "AND accounts.balance + v.min_dip >= 0"):
 				triples := parseValuesDeltaMinDipTriples(q)
 				var updated int64
@@ -1226,13 +1220,13 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 		}
 		qs := getQueries()
 		if len(qs) != 8 {
-			t.Fatalf("expected 8 queries (BEGIN, guarded UPDATE, ROLLBACK, BEGIN READ ONLY SELECT ROLLBACK, BEGIN, retry guarded UPDATE, INSERT, COMMIT), got %d: %v", len(qs), qs)
+			t.Fatalf("expected 8 queries (BEGIN, guarded UPDATE, ROLLBACK, autocommit SELECT, BEGIN, retry guarded UPDATE, INSERT, COMMIT), got %d: %v", len(qs), qs)
 		}
 		if qs[0] != "BEGIN" || !strings.Contains(qs[1], "AND accounts.balance + v.min_dip >= 0") || qs[2] != "ROLLBACK" {
 			t.Fatalf("expected immediate ROLLBACK after partial guarded UPDATE, got first 3 queries: %v", qs[:3])
 		}
-		if !strings.HasPrefix(qs[3], "BEGIN READ ONLY; SELECT id, balance FROM accounts") || !strings.HasSuffix(qs[3], "; ROLLBACK") || strings.Contains(qs[3], "FOR UPDATE") {
-			t.Fatalf("expected BEGIN READ ONLY non-locking SELECT ...; ROLLBACK before retry, got %q", qs[3])
+		if !strings.HasPrefix(qs[3], "SELECT id, balance FROM accounts") || strings.Contains(qs[3], "FOR UPDATE") {
+			t.Fatalf("expected autocommit non-locking SELECT before retry, got %q", qs[3])
 		}
 		if qs[4] != "BEGIN" || !strings.Contains(qs[5], "AND accounts.balance + v.delta >= 0") || !strings.HasPrefix(qs[6], "INSERT INTO transfers") || qs[7] != "COMMIT" {
 			t.Fatalf("unexpected optimistic retry queries: %v", qs[4:])
@@ -1367,10 +1361,9 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 			qs[0] != "BEGIN" ||
 			qs[1] != "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1,0,-50)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0" ||
 			qs[2] != "ROLLBACK" ||
-			!strings.HasPrefix(qs[3], "BEGIN READ ONLY; SELECT id, balance FROM accounts") ||
-			!strings.HasSuffix(qs[3], "; ROLLBACK") ||
+			!strings.HasPrefix(qs[3], "SELECT id, balance FROM accounts") ||
 			strings.Contains(qs[3], "FOR UPDATE") {
-			t.Fatalf("expected zero-net-delta 3-col guard rollback + BEGIN READ ONLY non-locking SELECT ...; ROLLBACK all-rejected short-circuit, got %v", qs)
+			t.Fatalf("expected zero-net-delta 3-col guard rollback + autocommit non-locking SELECT all-rejected short-circuit, got %v", qs)
 		}
 		bals := getBalances()
 		if bals[1] != 0 || bals[2] != 0 {
@@ -1405,7 +1398,7 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 			qs := getQueries()
 			wantUpd := "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1,50,0),(2,-60,-60),(3,10,-50)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0"
 			if len(qs) != 8 || qs[0] != "BEGIN" || qs[1] != wantUpd || qs[2] != "ROLLBACK" ||
-				!strings.HasPrefix(qs[3], "BEGIN READ ONLY; SELECT id, balance FROM accounts") || !strings.HasSuffix(qs[3], "; ROLLBACK") || strings.Contains(qs[3], "FOR UPDATE") ||
+				!strings.HasPrefix(qs[3], "SELECT id, balance FROM accounts") || strings.Contains(qs[3], "FOR UPDATE") ||
 				qs[4] != "BEGIN" || !strings.Contains(qs[5], "AND accounts.balance + v.delta >= 0") || !strings.HasPrefix(qs[6], "INSERT INTO transfers") || qs[7] != "COMMIT" {
 				t.Fatalf("unexpected query sequence:\n%v", qs)
 			}
@@ -1441,7 +1434,7 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 			qs := getQueries()
 			wantUpd := "UPDATE accounts SET balance = balance + v.delta FROM (VALUES (1,50,0),(2,-50,-50),(3,0,-50)) AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0"
 			if len(qs) != 8 || qs[0] != "BEGIN" || qs[1] != wantUpd || qs[2] != "ROLLBACK" ||
-				!strings.HasPrefix(qs[3], "BEGIN READ ONLY; SELECT id, balance FROM accounts") || !strings.HasSuffix(qs[3], "; ROLLBACK") || strings.Contains(qs[3], "FOR UPDATE") ||
+				!strings.HasPrefix(qs[3], "SELECT id, balance FROM accounts") || strings.Contains(qs[3], "FOR UPDATE") ||
 				qs[4] != "BEGIN" || !strings.Contains(qs[5], "AND accounts.balance + v.delta >= 0") || !strings.HasPrefix(qs[6], "INSERT INTO transfers") || qs[7] != "COMMIT" {
 				t.Fatalf("unexpected query sequence:\n%v", qs)
 			}
@@ -1507,25 +1500,16 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 				staged = nil
 				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
 				writePGFrame(c, 'Z', []byte{'I'})
-			case strings.HasPrefix(q, "BEGIN READ ONLY; SELECT id, balance") && strings.HasSuffix(q, "; ROLLBACK"):
-				writePGFrame(c, 'C', []byte("BEGIN\x00"))
-				for _, id := range []uint64{1, 2} {
-					writePGFrame(c, 'D', encodeDataRow(strconv.FormatUint(id, 10), strconv.FormatInt(committed[id], 10)))
-				}
-				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
-				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
-				writePGFrame(c, 'Z', []byte{'I'})
-				if !drainedOnRetry {
-					// Simulate concurrent debit draining account 1 right after optimistic read.
-					drainedOnRetry = true
-					committed[1] = 10
-				}
 			case strings.HasPrefix(q, "SELECT id, balance"):
 				for _, id := range []uint64{1, 2} {
 					writePGFrame(c, 'D', encodeDataRow(strconv.FormatUint(id, 10), strconv.FormatInt(committed[id], 10)))
 				}
 				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
-				writePGFrame(c, 'Z', []byte{'T'})
+				if strings.Contains(q, "FOR UPDATE") {
+					writePGFrame(c, 'Z', []byte{'T'})
+				} else {
+					writePGFrame(c, 'Z', []byte{'I'})
+				}
 				if !strings.Contains(q, "FOR UPDATE") && !drainedOnRetry {
 					// Simulate concurrent debit draining account 1 right after optimistic read.
 					drainedOnRetry = true
@@ -1593,7 +1577,7 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 		mu.Lock()
 		qs := append([]string(nil), queries...)
 		mu.Unlock()
-		if len(qs) != 10 || !strings.HasPrefix(qs[3], "BEGIN READ ONLY; SELECT id, balance") || !strings.HasSuffix(qs[3], "; ROLLBACK") || strings.Contains(qs[3], "FOR UPDATE") ||
+		if len(qs) != 10 || !strings.HasPrefix(qs[3], "SELECT id, balance") || strings.Contains(qs[3], "FOR UPDATE") ||
 			qs[6] != "ROLLBACK" || qs[7] != "BEGIN" || !strings.Contains(qs[8], "FOR UPDATE") || qs[9] != "COMMIT" {
 			t.Fatalf("expected optimistic retry drop -> FOR UPDATE fallback, got %d queries:\n%v", len(qs), qs)
 		}
@@ -1608,18 +1592,15 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 			case q == "ROLLBACK":
 				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
 				writePGFrame(c, 'Z', []byte{'I'})
-			case strings.HasPrefix(q, "BEGIN READ ONLY; SELECT id, balance") && strings.HasSuffix(q, "; ROLLBACK"):
-				writePGFrame(c, 'C', []byte("BEGIN\x00"))
-				writePGFrame(c, 'D', encodeDataRow("1", "100"))
-				writePGFrame(c, 'D', encodeDataRow("2", "50"))
-				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
-				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
-				writePGFrame(c, 'Z', []byte{'I'})
 			case strings.HasPrefix(q, "SELECT id, balance"):
 				writePGFrame(c, 'D', encodeDataRow("1", "100"))
 				writePGFrame(c, 'D', encodeDataRow("2", "50"))
 				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
-				writePGFrame(c, 'Z', []byte{'T'})
+				if strings.Contains(q, "FOR UPDATE") {
+					writePGFrame(c, 'Z', []byte{'T'})
+				} else {
+					writePGFrame(c, 'Z', []byte{'I'})
+				}
 			case strings.Contains(q, "AND accounts.balance + v.min_dip >= 0"):
 				writePGFrame(c, 'C', []byte("UPDATE 1\x00"))
 				writePGFrame(c, 'Z', []byte{'T'})
@@ -1651,6 +1632,212 @@ func TestRunGuardedRebaseBatch_AllPassAndOverdraftRollbackFallback(t *testing.T)
 		_, _, _, ambig, err := runGuardedRebaseBatchWithMask(c, batch)
 		if err == nil || !ambig {
 			t.Fatalf("expected ambiguous=true error on socket drop after retry COMMIT, got ambig=%v err=%v", ambig, err)
+		}
+	})
+}
+
+func TestOverdraftRetriesFlagAndLoop(t *testing.T) {
+	t.Run("flag_validation", func(t *testing.T) {
+		for _, tc := range []struct {
+			gr      bool
+			retries int
+			wantErr bool
+		}{
+			{false, 1, false},
+			{false, 0, true},
+			{false, 2, true},
+			{true, -1, true},
+			{true, 0, false},
+			{true, 1, false},
+			{true, 4, false},
+			{true, 5, true},
+		} {
+			err := validateOverdraftRetriesFlag(tc.gr, tc.retries)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateOverdraftRetriesFlag(%v, %d) err=%v, wantErr=%v", tc.gr, tc.retries, err, tc.wantErr)
+			}
+		}
+	})
+
+	t.Run("zero_skips_optimistic_retry", func(t *testing.T) {
+		var mu sync.Mutex
+		var qs []string
+		addr, stop := startMockPGServerCustomQuery(t, func(c net.Conn, q string) {
+			mu.Lock()
+			qs = append(qs, q)
+			mu.Unlock()
+			switch {
+			case q == "BEGIN":
+				writePGFrame(c, 'C', []byte("BEGIN\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "ROLLBACK":
+				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			case strings.Contains(q, "AND accounts.balance + v.min_dip >= 0"):
+				writePGFrame(c, 'C', []byte("UPDATE 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(q, "SELECT id, balance") && strings.Contains(q, "FOR UPDATE"):
+				writePGFrame(c, 'D', encodeDataRow("1", "100"))
+				writePGFrame(c, 'D', encodeDataRow("2", "50"))
+				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.Contains(q, "UPDATE accounts") && strings.Contains(q, "INSERT INTO transfers"):
+				writePGFrame(c, 'C', []byte("UPDATE 2\x00"))
+				writePGFrame(c, 'C', []byte("INSERT 0 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "COMMIT":
+				writePGFrame(c, 'C', []byte("COMMIT\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			default:
+				t.Errorf("unexpected query: %s", q)
+			}
+		})
+		defer stop()
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMaskRetries(c, []transfer{{1, 2, 30}, {2, 1, 200}}, 0)
+		if err != nil || ambig || comp != 1 || rej != 1 || !mask[0] || mask[1] {
+			t.Fatalf("got (%d,%d,%v,%v,%v)", comp, rej, mask, ambig, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(qs) != 7 || !strings.Contains(qs[4], "FOR UPDATE") {
+			t.Fatalf("expected direct FOR UPDATE fallback, got %v", qs)
+		}
+	})
+
+	t.Run("two_retries_second_succeeds", func(t *testing.T) {
+		var mu sync.Mutex
+		var qs []string
+		optReads := 0
+		bal1 := int64(100)
+		addr, stop := startMockPGServerCustomQuery(t, func(c net.Conn, q string) {
+			mu.Lock()
+			defer mu.Unlock()
+			qs = append(qs, q)
+			switch {
+			case q == "BEGIN":
+				writePGFrame(c, 'C', []byte("BEGIN\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "ROLLBACK":
+				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			case strings.Contains(q, "AND accounts.balance + v.min_dip >= 0"):
+				writePGFrame(c, 'C', []byte("UPDATE 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(q, "SELECT id, balance") && !strings.Contains(q, "FOR UPDATE"):
+				optReads++
+				writePGFrame(c, 'D', encodeDataRow("1", strconv.FormatInt(bal1, 10)))
+				writePGFrame(c, 'D', encodeDataRow("2", "50"))
+				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+				if optReads == 1 {
+					bal1 = 20 // concurrent drop causes retry 1 UPDATE to fail
+				}
+			case strings.Contains(q, "AND accounts.balance + v.delta >= 0"):
+				pairs := parseValuesDeltaPairs(q)
+				var upd int64
+				for _, p := range pairs {
+					if (p.id == 1 && bal1+p.delta >= 0) || (p.id == 2 && 50+p.delta >= 0) {
+						upd++
+					}
+				}
+				writePGFrame(c, 'C', []byte("UPDATE "+strconv.FormatInt(upd, 10)+"\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(q, "INSERT INTO transfers"):
+				writePGFrame(c, 'C', []byte("INSERT 0 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "COMMIT":
+				writePGFrame(c, 'C', []byte("COMMIT\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			default:
+				t.Errorf("unexpected query: %s", q)
+			}
+		})
+		defer stop()
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+		// Retry 1 sees {1:100,2:50}, accepts 1->2 30; concurrent drop to 20 causes UPDATE 1/2 -> ROLLBACK.
+		// Retry 2 sees {1:20,2:50}, rejects both (1->2 30 and 2->1 200) -> 0/2 with zero FOR UPDATE!
+		comp, rej, mask, ambig, err := runGuardedRebaseBatchWithMaskRetries(c, []transfer{{1, 2, 30}, {2, 1, 200}}, 2)
+		if err != nil || ambig || comp != 0 || rej != 2 || mask[0] || mask[1] {
+			t.Fatalf("got (%d,%d,%v,%v,%v), want (0,2,[false false],false,nil)", comp, rej, mask, ambig, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if optReads != 2 {
+			t.Fatalf("expected 2 optimistic reads, got %d: %v", optReads, qs)
+		}
+		for _, q := range qs {
+			if strings.Contains(q, "FOR UPDATE") {
+				t.Fatalf("must not fall back to FOR UPDATE, saw %q", q)
+			}
+		}
+	})
+
+	t.Run("two_retries_immediate_40001_fallback", func(t *testing.T) {
+		var mu sync.Mutex
+		var qs []string
+		optReads := 0
+		addr, stop := startMockPGServerCustomQuery(t, func(c net.Conn, q string) {
+			mu.Lock()
+			defer mu.Unlock()
+			qs = append(qs, q)
+			switch {
+			case q == "BEGIN":
+				writePGFrame(c, 'C', []byte("BEGIN\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "ROLLBACK":
+				writePGFrame(c, 'C', []byte("ROLLBACK\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			case strings.Contains(q, "AND accounts.balance + v.min_dip >= 0"):
+				writePGFrame(c, 'C', []byte("UPDATE 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.HasPrefix(q, "SELECT id, balance") && !strings.Contains(q, "FOR UPDATE"):
+				optReads++
+				writePGFrame(c, 'D', encodeDataRow("1", "100"))
+				writePGFrame(c, 'D', encodeDataRow("2", "50"))
+				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			case strings.Contains(q, "AND accounts.balance + v.delta >= 0"):
+				writePGFrame(c, 'E', []byte("SERROR\x00C40001\x00Mcould not serialize access\x00\x00"))
+				writePGFrame(c, 'Z', []byte{'E'})
+			case strings.HasPrefix(q, "SELECT id, balance") && strings.Contains(q, "FOR UPDATE"):
+				writePGFrame(c, 'D', encodeDataRow("1", "100"))
+				writePGFrame(c, 'D', encodeDataRow("2", "50"))
+				writePGFrame(c, 'C', []byte("SELECT 2\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case strings.Contains(q, "UPDATE accounts") && strings.Contains(q, "INSERT INTO transfers"):
+				writePGFrame(c, 'C', []byte("UPDATE 2\x00"))
+				writePGFrame(c, 'C', []byte("INSERT 0 1\x00"))
+				writePGFrame(c, 'Z', []byte{'T'})
+			case q == "COMMIT":
+				writePGFrame(c, 'C', []byte("COMMIT\x00"))
+				writePGFrame(c, 'Z', []byte{'I'})
+			default:
+				t.Errorf("unexpected query: %s", q)
+			}
+		})
+		defer stop()
+		c, err := dialPG(addr, "postgres", "postgres")
+		if err != nil {
+			t.Fatalf("dial: %v", err)
+		}
+		defer c.close()
+		comp, rej, _, ambig, err := runGuardedRebaseBatchWithMaskRetries(c, []transfer{{1, 2, 30}, {2, 1, 200}}, 2)
+		if err != nil || ambig || comp != 1 || rej != 1 {
+			t.Fatalf("got (%d,%d,%v,%v)", comp, rej, ambig, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if optReads != 1 {
+			t.Fatalf("40001 must fall back immediately without second optimistic read, got %d reads: %v", optReads, qs)
 		}
 	})
 }
