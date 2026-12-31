@@ -84,6 +84,7 @@ type Result struct {
 	Mode                 string       `json:"mode"`
 	CheckBalances        bool         `json:"check_balances"`
 	GuardedRebase        bool         `json:"guarded_rebase,omitempty"`
+	OverdraftRetries     int          `json:"overdraft_retries,omitempty"`
 	Addr                 string       `json:"addr"`
 	BatchSize            int          `json:"batch_size"`
 	EffectiveBatchSize   float64      `json:"effective_batch_size"`

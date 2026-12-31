@@ -261,6 +261,38 @@ Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NV
 
 Full `v1` vs `v2` tables, exact latencies, balance verification checks, binary SHA-256 digests, and `pprof` digests are archived in Section 36 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 30 OLTP Breakout (`#2205`, `host171`, `tree-db/treedb@f11b3726`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; durable local TCP loopback, `-check-balances=true`, 100,000 accounts, Zipf `1.0`, 3s warmup + 10s test) after merging all four Wave 30 `tree-db/treedb` PRs: `W30-2` (`#2209` `b2404351`, zero-alloc `checkDocIntWidthBounds` fast path, `9.4×–10.1×` faster), `W30-3` (`#2211` `6ee9c4f8`, `notNullIncVerified` + `joinedTbl` reuse + `template-v1` materializer guard, `-31.9% ns/op`), `W30-1` (`#2213` `ff3f0d0a`, native `RoutePrimaryKeyIn` autocommit multi-element `pk IN` pushdown, `46.5×` faster), and `W30-4` (`#2214` `f11b3726`, parallel `StageWaveRebasedIntent` + deduplicated `primaryState` + disjoint-range Step A bypass, `2.70×` faster). **Hardware note:** absolute `host171` (10-core Intel) numbers below are kept strictly separated from the `host111` (16-core AMD) `postgres:16` / `tigerbeetle:0.16.78` baselines at the top of this file.
+
+- **All Wave 30 North-Star Gates passed** with `failed=0`, `conflict_40001=0`, `ambiguous_commits=0`, and `balance_verified=true` on every cell:
+  - `100M` `document/json` peak (`p32, b256, c=8192`, `0.0000%` rej): **`257,681.5 TPS`** (`PASS >= 255K`; **`+14.0%`** vs W29 `225,956.0`; **`3.95×`** `host111` R1 TB peak `65,282.3`, **`4.02×`** fresh TB `64,170.6`).
+  - `100M` `document/json` single-conn `VALUES` (`c=1, b=4096`): **`150,732.8 TPS`** (`PASS >= 142K`; **`+19.5%`** vs W29 `126,156.8`).
+  - `1M` `document/json` **native autocommit** PK-IN (no `BEGIN READ ONLY` wrapper; `-overdraft-retries=1` / `2`): **`126,310.8 TPS`** (`or=1`, `PASS >= 105K`, **`+30.0%`** vs W29 `v2` `97,199.1`, **`2.64×`** vs W29 `v1` `47,908.1`) and **`127,966.5 TPS`** (`or=2`, **`+31.7%`** vs W29 `v2`).
+  - `ENGINE = row` reference (`100M`, `-guarded-rebase=true`): **`217,933.5 TPS`** (`p32, b256, c=8192`) and **`138,444.8 TPS`** (`c=1, b=4096`) — `document/json` leads `row` by **`+18.2%`** and **`+8.9%`**.
+
+| Workload (`host171`, Durable TCP, `bal_ok=true`) | Engine / Format | `init` | TPS | `effB` | Rej % (4dp) | `tx` `p50 / p99 / p999` (ms) | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `batcher` `p32, b256, c=8192` (`-guarded-rebase=true`) | `document/json` | `100M` | **257,681.5** | 235.61 | 0.00% (`0.0000%`) | 26.85 / 101.35 / 180.13 | **`+14.0%` vs W29** (`253,538.5` pprof diag) |
+| `batcher` `p16, b128, c=4096` (`-guarded-rebase=true`) | `document/json` | `100M` | **229,145.6** | 128.00 | 0.00% (`0.0000%`) | 18.18 / 40.72 / 69.90 | `+14.1%` vs W29 `200,908.8` |
+| `batcher` `p4, b256, c=1024` (`-guarded-rebase=true`) | `document/json` | `100M` | **173,891.2** | 248.63 | 0.00% (`0.0000%`) | 5.18 / 15.30 / 24.25 | `batch p99=14.80 ms` |
+| `batcher` `p4, b256, c=4096` (`-guarded-rebase=true`) | `document/json` | `100M` | **181,222.4** | 256.00 | 0.00% (`0.0000%`) | 21.88 / 37.75 / 46.07 | `+10.5%` vs W29 `164,070.4` |
+| `values` `c=1, b=4096` (`-guarded-rebase=true`) | `document/json` | `100M` | **150,732.8** | 4,096.00 | 0.00% (`0.0000%`) | 25.54 / 42.91 / 54.78 | **`+19.5%` vs W29 `126,156.8`** |
+| `batcher` `p32, b256, c=4096` (`or=1`, native autocommit) | `document/json` | `1M` | **126,310.8** | 142.08 | 0.51% (`0.5096%`) | 28.84 / 83.75 / 115.22 | **`+30.0%` vs W29 `v2`** (`129,493.5` pprof diag) |
+| `batcher` `p32, b256, c=4096` (`or=2`, native autocommit) | `document/json` | `1M` | **127,966.5** | 142.82 | 0.50% (`0.4995%`) | 29.05 / 79.10 / 101.46 | **`+31.7%` vs W29 `v2`** (`p99 -4.65 ms` vs `or=1`) |
+| `batcher` `p16, b256, c=1024` (`or=1`, native autocommit) | `document/json` | `1M` | **122,755.7** | 111.84 | 0.50% (`0.5015%`) | 7.18 / 24.30 / 37.69 | **`+39.0%` vs W29 `v2` `88,299.5`** |
+| `values` `c=1, b=4096` (`or=1`, native autocommit) | `document/json` | `1M` | **108,953.6** | 4,096.00 | 0.48% (`0.4784%`) | 38.14 / 53.34 / 61.76 | **`+70.5%` vs W29 `v2` `63,897.6`** |
+| `values` `c=1, b=4096` (`FOR UPDATE`) | `document/json` | `1M` | **126,976.0** | 4,096.00 | 0.53% (`0.5255%`) | 30.57 / 48.21 / 56.46 | `+6.2%` vs W29 `119,603.2` |
+| `batcher` `p32, b256, c=8192` (`-guarded-rebase=true`) | `row` | `100M` | **217,933.5** | 235.55 | 0.00% (`0.0000%`) | 27.95 / 144.93 / 296.85 | `doc/json` leads `+18.2%` |
+| `values` `c=1, b=4096` (`-guarded-rebase=true`) | `row` | `100M` | **138,444.8** | 4,096.00 | 0.00% (`0.0000%`) | 28.25 / 48.48 / 51.71 | `doc/json` leads `+8.9%` |
+
+- **5s diagnostic `pprof` activation proofs (`document/json`, `-block-profile-rate=10000 -mutex-profile-fraction=1`):**
+  - `100M` (`253,538.5 TPS`): **`6.78` active cores** (`33.89s / 5s`, up from W29 `6.52`). Target symbols collapsed: `checkDocIntWidthBounds` **`0.10s` (`0.30%`)**, `filterGuardedCandidates` **`0.01s` (`0.03%`)**, `extractSchemaTupleFromTxDoc` **`0` samples (`0.00%`)**, `StageWaveRebasedIntent` `0.31s` (`0.91%`), `executeNativeCOWFlatCombinerGroup` `3.60s` (`10.62%`). Top flat: `maps.ctrlGroup.matchH2` (`7.20%`), `zstd.(*fastEncoder).EncodeNoHist` (`3.87%`), `aeshashbody` (`3.19%`), `cowbtree.searchStringBytesWithSkip` (`2.95%`). `mutex.pprof` total `36.05s` (`executeNativeCOWFlatCombinerGroup` `27.79s = 77.09%`); `block.pprof` total `267.61s` (`commitNativePlanObserved` `149.62s = 55.91%`, `finishInFlight` `2.15s = 0.80%`).
+  - `1M` native autocommit (`129,493.5 TPS`): **`3.38` active cores** (`16.92s / 5s`). **`execParallelProjectedScan`: `0` samples (`0.00%`)** without any `BEGIN READ ONLY` wrapper (`executeSelectInTxCoreWithMeta` `0.72s = 4.26%`, `NativeJSONRead.VisitSortedBatch` `0.15s = 0.89%`). `checkDocIntWidthBounds` `0.12s` (`0.71%`), `filterGuardedCandidates` `0.02s` (`0.12%`), `extractSchemaTupleFromTxDoc` **`0` samples**. `mutex.pprof` total **`3.72s`** (down from W29 `v2` `5.81s`).
+- **Wave 31 lead (`document/template-v1` bonus reference):** An accidental default-format (`-format template-v1`) sweep hit `161,422.7 TPS` (`100M p32, b256, c=8192`) and `94,753.2 / 97,485.9 TPS` (`1M or=1/2`). Its `5s` CPU profile showed `notNullIncVerified` skipped `extractSchemaTupleFromTxDoc` only on `document/json`, leaving `16.23%` (`5.58s / 34.39s`) in `extractSchemaTupleFromTxDoc` plus `7.82%` (`2.69s`) in `extractTemplateV1` — a clear Wave 31 parity target.
+
+Full Wave 30 tables (`document/json`, `ENGINE = row`, bonus `document/template-v1`), exact 4dp rejection ratios, latencies, balance checks, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 37 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*

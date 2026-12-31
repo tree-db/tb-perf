@@ -5295,3 +5295,77 @@ Root cause caught by `w29_1M_p32_b256_diag.cpu.pprof`: standalone autocommit `SE
   - CPU total: **`25.07s / 6s` = `4.18` active cores** (`417.53%`). `execParallelProjectedScan`: **`0.00s` (`0.00%`)** (down from `43.33s` / `85.01%` in `v1`). `executeSelectInTxCoreWithMeta`: **`0.73s` (`2.91%`)**.
   - Mutex total: **`5.81s`**.
   - Block total: **`258.29s`** (`commitActiveExplicitTx` `154.53s` = `59.83%`).
+
+## 37. Wave 30 OLTP Breakout (`#2205`, `tree-db/treedb@f11b3726`, Exclusive `host171`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; durable local TCP loopback, `-durability durable`, `-num-accounts 100000`, `-zipf 1.0`, `-warmup-secs 3 -test-secs 10`, `-check-balances=true`). Uncommitted JSON/pprof artifacts live locally under `results/wave30/` (untracked).
+
+- **Merged `tree-db/treedb` Wave 30 PRs (`main@f11b3726879488114b6006b9bd6695903ccb5f7a`):**
+  - `W30-2` (`#2206` / PR `#2209` → `b240435112f9f37fe4e54cf481e019e64cefd97a`): zero-alloc `checkDocIntWidthBounds` fast path (`9.4×–10.1×` faster: `BIGINT` `76.8→8.19 ns`, `INT` `81.1→8.33 ns`, `SMALLINT` `86.4→8.54 ns`, `0 B/op`, `0 allocs/op`).
+  - `W30-3` (`#2207` / PR `#2211` → `6ee9c4f8e197d127d85fb795c4f6a4f490165e73`): `notNullIncVerified` + `joinedTbl` reuse + `DocumentFormatTemplateV1` materializer guard (`-31.9% ns/op`, `484→330 µs`, `-50.3% B/op`, `-25.9% allocs/op`).
+  - `W30-1` (`#2204` / PR `#2213` → `ff3f0d0a00cc454133ff164998bf1946266f34fe`): native `RoutePrimaryKeyIn` + SQL multi-element `pk IN` pushdown (`46.5×` faster `4.13ms→87–90 µs`, `390×` fewer docs `100K→256`, `77.8×` fewer allocs `1400→18`).
+  - `W30-4` (`#2208` / PR `#2214` → `f11b3726879488114b6006b9bd6695903ccb5f7a`): parallel `StageWaveRebasedIntent` + deduplicated `primaryState` + independent `effectRanges`/`primaryRanges` disjoint-range Step A bypass (`2.70×` faster, `324.7→120.5 µs/op`, `-62.9%`).
+- **`pgwire-pipeline-bench` Wave 30 changes (`tree-db/tb-perf#42`):**
+  - Removed the `BEGIN READ ONLY; ...; ROLLBACK` workaround in `runOptimisticOverdraftRetry`; retries now issue plain autocommit `SELECT id, balance FROM accounts WHERE id IN (...) ORDER BY id` natively hitting `RoutePrimaryKeyIn`.
+  - Added `-overdraft-retries` (`0..4`, default `1`), `validateOverdraftRetriesFlag`, and `Result.OverdraftRetries`.
+- **Binary SHA-256 digests:**
+  - Sweep binaries (`results/wave30/binaries.sha256`):
+    - `treedb-pgwire` (`f11b3726`): `920d5cc761bb3baf661a9b9cee46fec7a0e7ee91ac5840339037b71c972f7b79`
+    - `pgwire-pipeline-bench`: `a333235139a1bf9ee538c974e70f8a76487d289e741b6f6cd976c7df9ec94c64`
+  - `w30_json_*_diag` re-capture binaries (`results/wave30/binaries_pp.sha256`):
+    - `treedb-pgwire` (`f11b3726`): `c87f31346f9bf56f385831a7fb58ca1bfd3cdd85db957966741f8f04e47ff69f`
+    - `pgwire-pipeline-bench`: `10c724ade7ab85d37b484170d925279aa9d0638f658458bb718b09841324336d`
+
+### 37a. `document/json` Primary Qualification Matrix (`-format json`, `bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w30_json_100M_p32_b256_c8192` | **257,681.5** | 235.61 | 2,576,815 / 0 (`0.00%`, `0.0000%`) | 26.85 / 101.35 / 180.13 | 23.36 / 95.92 / 177.46 | 89,072,112 |
+| `w30_json_100M_p32_b256_diag` *(1st pass)* | **240,395.9** | 237.22 | 2,403,959 / 0 (`0.00%`, `0.0000%`) | 28.42 / 112.14 / 464.94 | 25.06 / 104.32 / 452.58 | 90,146,236 |
+| `w30_json_100M_p32_b256_diag` *(pprof re-capture)* | **253,538.5** | 235.30 | 2,535,385 / 0 (`0.00%`, `0.0000%`) | 27.01 / 115.36 / 197.19 | 23.46 / 109.03 / 192.42 | 89,719,236 |
+| `w30_json_100M_p16_b128_c4096` | **229,145.6** | 128.00 | 2,291,456 / 0 (`0.00%`, `0.0000%`) | 18.18 / 40.72 / 69.90 | 9.08 / 23.06 / 43.60 | 89,714,661 |
+| `w30_json_100M_p4_b256_c1024` | **173,891.2** | 248.63 | 1,738,912 / 0 (`0.00%`, `0.0000%`) | 5.18 / 15.30 / 24.25 | 4.89 / 14.80 / 24.07 | 92,709,577 |
+| `w30_json_100M_p4_b256_c4096` | **181,222.4** | 256.00 | 1,812,224 / 0 (`0.00%`, `0.0000%`) | 21.88 / 37.75 / 46.07 | 4.98 / 13.64 / 21.52 | 92,645,108 |
+| `w30_json_100M_gr_val_c1_b4096` | **150,732.8** | 4,096.00 | 1,507,328 / 0 (`0.00%`, `0.0000%`) | 25.54 / 42.91 / 54.78 | 25.54 / 42.91 / 54.78 | 93,756,870 |
+| `w30_json_1M_p32_b256_c4096_or1` | **126,310.8** | 142.08 | 1,256,671 / 6,437 (`0.51%`, `0.5096%`) | 28.84 / 83.75 / 115.22 | 26.55 / 81.66 / 110.23 | 1,537 |
+| `w30_json_1M_p32_b256_c4096_or2` | **127,966.5** | 142.82 | 1,273,273 / 6,392 (`0.50%`, `0.4995%`) | 29.05 / 79.10 / 101.46 | 26.42 / 77.39 / 108.52 | 1,480 |
+| `w30_json_1M_p32_b256_diag` *(1st pass)* | **126,239.9** | 141.84 | 1,256,420 / 5,979 (`0.47%`, `0.4736%`) | 29.77 / 80.32 / 103.65 | 26.86 / 76.79 / 102.67 | 4,691 |
+| `w30_json_1M_p32_b256_diag` *(pprof re-capture)* | **129,493.5** | 143.15 | 1,288,801 / 6,134 (`0.47%`, `0.4737%`) | 28.16 / 80.06 / 103.44 | 25.95 / 77.61 / 100.07 | 1,365 |
+| `w30_json_1M_p16_b256_c1024_or1` | **122,755.7** | 111.84 | 1,221,401 / 6,156 (`0.50%`, `0.5015%`) | 7.18 / 24.30 / 37.69 | 5.35 / 22.84 / 35.09 | 762 |
+| `w30_json_1M_gr_val_c1_b4096_or1` | **108,953.6** | 4,096.00 | 1,084,324 / 5,212 (`0.48%`, `0.4784%`) | 38.14 / 53.34 / 61.76 | 38.14 / 53.34 / 61.76 | 8,031 |
+| `w30_json_1M_val_c1_b4096_fu` (`FOR UPDATE`) | **126,976.0** | 4,096.00 | 1,263,087 / 6,673 (`0.53%`, `0.5255%`) | 30.57 / 48.21 / 56.46 | 30.57 / 48.21 / 56.46 | 4,754 |
+
+### 37b. `ENGINE = row` Reference & Bonus `document/template-v1` Sweep (`bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell (Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `w30_row_100M_p32_b256_c8192` (`row`) | **217,933.5** | 235.55 | 2,179,335 / 0 (`0.00%`, `0.0000%`) | 27.95 / 144.93 / 296.85 | 24.67 / 138.96 / 293.59 | 90,812,477 |
+| `w30_row_100M_gr_val_c1_b4096` (`row`) | **138,444.8** | 4,096.00 | 1,384,448 / 0 (`0.00%`, `0.0000%`) | 28.25 / 48.48 / 51.71 | 28.25 / 48.48 / 51.71 | 94,552,370 |
+| `w30_100M_p32_b256_c8192` (`template-v1`) | 161,422.7 | 234.73 | 1,614,227 / 0 (`0.00%`, `0.0000%`) | 38.85 / 212.19 / 360.27 | 34.13 / 205.09 / 353.54 | 93,440,379 |
+| `w30_100M_p32_b256_diag` (`template-v1`) | 162,383.6 | 234.79 | 1,623,836 / 0 (`0.00%`, `0.0000%`) | 39.24 / 204.59 / 354.88 | 35.05 / 194.67 / 350.93 | 92,918,394 |
+| `w30_100M_p16_b128_c4096` (`template-v1`) | 171,596.8 | 128.00 | 1,715,968 / 0 (`0.00%`, `0.0000%`) | 21.62 / 54.05 / 104.40 | 10.54 / 31.69 / 93.57 | 92,731,896 |
+| `w30_100M_p4_b256_c1024` (`template-v1`) | 125,600.6 | 247.73 | 1,256,006 / 0 (`0.00%`, `0.0000%`) | 6.63 / 28.22 / 39.76 | 6.28 / 27.02 / 38.60 | 94,595,351 |
+| `w30_100M_p4_b256_c4096` (`template-v1`) | 128,819.2 | 256.00 | 1,288,192 / 0 (`0.00%`, `0.0000%`) | 29.77 / 56.22 / 68.04 | 6.50 / 25.63 / 38.54 | 94,377,909 |
+| `w30_100M_gr_val_c1_b4096` (`template-v1`) | 98,713.6 | 4,096.00 | 987,136 / 0 (`0.00%`, `0.0000%`) | 40.02 / 57.08 / 64.15 | 40.02 / 57.08 / 64.15 | 95,952,989 |
+| `w30_1M_p32_b256_c4096_or1` (`template-v1`) | 94,753.2 | 137.05 | 942,456 / 5,076 (`0.54%`, `0.5357%`) | 40.09 / 108.21 / 131.50 | 36.38 / 105.21 / 129.28 | 11,042 |
+| `w30_1M_p32_b256_c4096_or2` (`template-v1`) | 97,485.9 | 138.06 | 969,782 / 5,077 (`0.52%`, `0.5208%`) | 38.83 / 104.91 / 127.86 | 34.15 / 100.44 / 126.67 | 47 |
+| `w30_1M_p32_b256_diag` (`template-v1`) | 98,297.0 | 140.63 | 978,139 / 4,831 (`0.49%`, `0.4915%`) | 37.63 / 105.59 / 121.80 | 34.63 / 98.52 / 121.04 | 1,468 |
+| `w30_1M_p16_b256_c1024_or1` (`template-v1`) | 90,254.1 | 107.13 | 898,053 / 4,488 (`0.50%`, `0.4973%`) | 9.68 / 39.04 / 59.83 | 7.51 / 33.17 / 53.62 | 12,988 |
+| `w30_1M_gr_val_c1_b4096_or1` (`template-v1`) | 68,403.2 | 4,096.00 | 680,444 / 3,588 (`0.52%`, `0.5245%`) | 61.68 / 82.70 / 84.64 | 61.68 / 82.70 / 84.64 | 1,638 |
+| `w30_1M_val_c1_b4096_fu` (`template-v1`, `FOR UPDATE`) | 107,724.8 | 4,096.00 | 1,072,142 / 5,106 (`0.47%`, `0.4740%`) | 36.51 / 54.08 / 62.14 | 36.51 / 54.08 / 62.14 | 4,370 |
+
+### 37c. Wave 30 Diagnostic `pprof` Summary (`-block-profile-rate=10000 -mutex-profile-fraction=1`, 5s CPU)
+
+- **`w30_json_100M_p32_b256_diag` (`253,538.5 TPS`, `document/json`):**
+  - CPU total: **`33.89s / 5s` = `6.78` active cores** (`677.67%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`7.20%`), `zstd.(*fastEncoder).EncodeNoHist` (`3.87%` flat / `4.10%` cum), `aeshashbody` (`3.19%`), `cowbtree.searchStringBytesWithSkip` (`2.95%` flat / `4.19%` cum).
+  - Target activation proofs: `checkDocIntWidthBounds` **`0.10s` cum (`0.30%`, `0.09s` flat)**, `filterGuardedCandidates` **`0.01s` cum (`0.03%`)**, `extractSchemaTupleFromTxDoc` **`0` samples (`0.00%`)**, `StageWaveRebasedIntent` `0.31s` cum (`0.91%`), `executeNativeCOWFlatCombinerGroup` `3.60s` cum (`10.62%`), `applyIntoCore` `1.03s` cum (`3.04%`).
+  - Mutex total: **`36.05s`** (`commitNativePlanWithJournal` `30.98s = 85.93%`, `executeNativeCOWFlatCombinerGroup` `27.79s = 77.09%`, `nextSerialValue` / `prefetchMu` `0` samples).
+  - Block total: **`267.61s`** (`commitActiveExplicitTx` `161.96s = 60.52%`, `commitNativePlanObserved` `149.62s = 55.91%`, `finishInFlight` `2.15s = 0.80%`).
+- **`w30_json_1M_p32_b256_diag` (`129,493.5 TPS`, `document/json`, native autocommit):**
+  - CPU total: **`16.92s / 5s` = `3.38` active cores** (`338.38%`). Top flat: `cowbtree.searchStringBytesWithSkip` (`8.22%` flat / `13.59%` cum), `maps.ctrlGroup.matchH2` (`5.50%`), `binary.bigEndian.Uint64` (`5.26%`).
+  - Target activation proofs: `execParallelProjectedScan` **`0` samples (`0.00%`)** (zero `BEGIN READ ONLY` wrapper), `executeSelectInTxCoreWithMeta` `0.72s` cum (`4.26%`), `NativeJSONRead.VisitSortedBatch` `0.15s` cum (`0.89%`), `Transaction.VisitSortedBatch` `0.96s` cum (`5.67%`), `checkDocIntWidthBounds` `0.12s` cum (`0.71%`), `filterGuardedCandidates` `0.02s` cum (`0.12%`), `extractSchemaTupleFromTxDoc` **`0` samples (`0.00%`)**, `StageWaveRebasedIntent` `0.12s` cum (`0.71%`).
+  - Mutex total: **`3.72s`** (down from W29 `v2` `5.81s`).
+  - Block total: **`304.41s`** (`commitActiveExplicitTx` `142.22s = 46.72%`, `commitNativePlanObserved` `42.04s = 13.81%`).
+- **Bonus `template-v1` profiles (Wave 31 opportunity):**
+  - `w30_100M_p32_b256_diag` (`162,383.6 TPS`): `34.39s / 5s` (`6.88` active cores); `extractSchemaTupleFromTxDoc` **`5.58s` cum (`16.23%`)**, `extractTemplateV1` **`2.69s` cum (`7.82%`)**.
+  - `w30_1M_p32_b256_diag` (`98,297.0 TPS`): `20.23s / 5s` (`4.05` active cores); `execParallelProjectedScan` **`0` samples (`0.00%`)**, `NativeJSONRead.VisitSortedBatch` `0.11s` (`0.54%`), `extractSchemaTupleFromTxDoc` **`2.67s` cum (`13.20%`)**, `extractTemplateV1` **`1.42s` cum (`7.02%`)**.
