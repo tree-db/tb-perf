@@ -232,6 +232,35 @@ Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NV
 
 Full 20-cell `FOR UPDATE`, `1-tx` concurrency sweep, post-`#2170` 28-cell matrix, `pprof` CPU/mutex/`alloc_space` digests, and binary SHA-256 hashes are archived in Section 35 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 29 Central-Lock Breakout (`#2183`, `host171`, `tree-db/treedb@c4119149`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; durable local TCP loopback, `ENGINE = document` / `json`, `-check-balances=true`, 100,000 accounts, Zipf `1.0`, 3s warmup + 10s test) after merging all six Wave 29 `tree-db/treedb` PRs: `L1` (`#2192` `8c5e4537`, 1-shard MVCC commit + batched Step 3), `L2` (`#2194` `4735aa52`, 65,536-ID serial block reserve + per-column bounds), `L3` (`#2197` `c4119149`, `PointChangedIn` cold-key skip + map pooling), `L4` (`#2196` `52c66f7a`, parallel `sortAndCompact` + `RebaseWavePoint` entry cache), `L5` (`#2193` `d4b2314f`, `4.08×` faster `MultiRunWave`), and `L6` (`#2191` `9fa6671d`, `-block-profile-rate` & `-mutex-profile-fraction` flags).
+
+- **Non-negative `100M` balance (`0.0000%` rejected, `-guarded-rebase=true`) broke through to `225,956.0 TPS` (`3.46×` Round-1 TigerBeetle peak `65,282.3`, `3.52×` fresh TigerBeetle `64,170.6`)** — scaling to **`6.52` active cores** (`39.10s / 6.00s` CPU, flat profile with top node `maps.ctrlGroup.matchH2` at `6.04%`).
+- **`1M` balance (`~0.49%` rejected, `-guarded-rebase=true`)** caught an autocommit planner gap during initial `v1` qualification: standalone autocommit `SELECT id, balance FROM accounts WHERE id IN (...) ORDER BY id` missed TreeDB's transactional PK-IN point-lookup fast path (`sql/txn.go:12439`) and fell through to `query/planner.go:selectRoute()` → `RouteParallelProjectedScan` (`85.01%` CPU in full 100K-row scan!). Wrapping the non-locking retry read in `BEGIN READ ONLY; ...; ROLLBACK` (still strictly outside the retry write tx, zero `FOR UPDATE`, zero MVCC read deps carried over) cut `execParallelProjectedScan` from **`85.01%` → `0.00%`** (`executeSelectInTxCoreWithMeta` `2.91%`), boosting `1M` cells **`2.03×–2.97×`** to **`97,199.1 TPS`** (`p32, b256, c=4096`; `98,264.4 TPS` diagnostic) and slashing `p99` by `3.6×–5.2×`.
+
+| Workload (`host171`, `document/json`, Durable TCP, `bal_ok=true`) | `init` | TPS | `effB` | Rej % (4dp) | `tx` `p50 / p99 / p999` (ms) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `batcher` `p4, b256, c=4096` (`-guarded-rebase=true`) | `100M` | **164,070.4** | 256.00 | 0.00% (`0.0000%`) | 23.96 / 42.49 / 53.58 | `failed=0, 40001=0, amb=0` |
+| `batcher` `p16, b128, c=4096` (`-guarded-rebase=true`) | `100M` | **200,908.8** | 128.00 | 0.00% (`0.0000%`) | 20.79 / 41.63 / 55.60 | `+39.9%` vs pre-W29 |
+| `batcher` `p32, b128, c=4096` (`-guarded-rebase=true`) | `100M` | **199,391.7** | 123.34 | 0.00% (`0.0000%`) | 19.70 / 45.10 / 87.88 | `batch p99=43.45 ms` |
+| `batcher` `p32, b256, c=8192` (`-guarded-rebase=true`) | `100M` | **225,956.0** | 236.28 | 0.00% (`0.0000%`) | 30.99 / 111.70 / 205.49 | **`3.46×` R1 TB peak** (`222,742.0` diag) |
+| `values` `c=1, b=4096` (`-guarded-rebase=true`) | `100M` | **126,156.8** | 4,096.00 | 0.00% (`0.0000%`) | 30.94 / 46.86 / 54.06 | Single-stream zero-overdraft |
+| `batcher` `p4, b1024, c=1024` (`-guarded-rebase=true`, `v2`) | `1M` | **87,861.5** | 202.40 | 0.53% (`0.5349%`) | 9.70 / 43.07 / 71.22 | `v1` scan bug: `29,543.3` (`2.97×`) |
+| `batcher` `p16, b256, c=1024` (`-guarded-rebase=true`, `v2`) | `1M` | **88,299.5** | 101.72 | 0.49% (`0.4872%`) | 10.23 / 34.56 / 66.49 | `v1` scan bug: `40,051.5` (`2.20×`) |
+| `batcher` `p32, b128, c=4096` (`-guarded-rebase=true`, `v2`) | `1M` | **95,281.3** | 123.42 | 0.51% (`0.5100%`) | 39.88 / 103.67 / 123.51 | `v1` scan bug: `35,926.4` (`2.65×`) |
+| `batcher` `p32, b256, c=4096` (`-guarded-rebase=true`, `v2`) | `1M` | **97,199.1** | 139.39 | 0.45% (`0.4450%`) | 37.71 / 107.59 / 131.19 | `v1`: `47,908.1` (`2.03×`; `98,264.4` diag) |
+| `values` `c=1, b=4096` (`-guarded-rebase=true`, `v2`) | `1M` | **63,897.6** | 4,096.00 | 0.50% (`0.5011%`) | 66.72 / 85.52 / 108.60 | `v1`: `29,491.2` (`2.17×`); `~100%` retry rate |
+| `values` `c=1, b=4096` (`FOR UPDATE`) | `1M` | **119,603.2** | 4,096.00 | 0.50% (`0.4967%`) | 32.86 / 47.29 / 53.77 | `+1.7%` vs Q1 `117,555.2` |
+| `1-tx` `c=64` | `1M` | **17,010.9** | 1.00 | 0.00% (`0.0000%`) | 1.74 / 21.11 / 40.20 | Guardrail (`failed=0, 40001=0`) |
+
+- **Wave 30 decision data (`100M` `p32, b256` diagnostic `pprof`, `-block-profile-rate=10000 -mutex-profile-fraction=1`):**
+  - `executeNativeCOWFlatCombinerGroup` is **no longer a single-core CPU bottleneck** (`4.25s / 39.10s = 10.87%` cum CPU across `6.52` active cores).
+  - Total `mutex.pprof` delay dropped **`2.8×`** from `75.96s` baseline to **`27.12s`** (`nextSerialValue` / `prefetchMu` completely eliminated; `finishInFlight` only `1.44s = 0.76%` of `block.pprof`). However, **`executeNativeCOWFlatCombinerGroup.func14` / `.func1` still accounts for `21.57s / 27.12s` (`79.56%`)** of remaining mutex delay (and `commitNativePlanObserved` holds `126.92s / 188.60s = 67.30%` of `block.pprof` waiting on combiner queue + WAL `fsync`), making flat-combiner lock/queue decoupling the primary Wave 30 target.
+  - On `1M` (`v2`, `p32, b256`), `execParallelProjectedScan` is `0%`, `mutex.pprof` is `5.81s`, and `commitActiveExplicitTx` holds `154.53s / 258.29s` (`59.83%`) of `block.pprof`. The remaining gap vs `100M` (`97.2K` vs `226.0K`) reflects overdraft retry frequency (`1 - (1 - 0.0049)^139 ≈ 49.5%` of batches contain ≥1 overdraft on hot account `#1`, paying an extra `ROLLBACK` + read + retry tx).
+
+Full `v1` vs `v2` tables, exact latencies, balance verification checks, binary SHA-256 digests, and `pprof` digests are archived in Section 36 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
