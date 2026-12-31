@@ -5415,3 +5415,52 @@ Measured via alternating uninstrumented A/B runs (`f11b3726` vs merged Wave 31 `
 - **`W31-4` (`#2224`):** `PointChangedIn` on leader = **`0.00s` (`0` samples, `100%` offloaded: `0.56s` `func7.1` + `0.51s` `func7`)**; `RebaseWavePoint` = **`0.45s` `func7.1` / `0.60s` total (`75.0%` on `cowWaveWorkerPool`, `>= 75%` PASS; `0.15s` leader `inWorking` hot-key collisions)**.
 - **Mutex total:** **`38.30s`** (`commitNativePlanWithJournal` `32.99s = 86.15%`, `executeNativeCOWFlatCombinerGroup` `29.49s = 76.99%`).
 - **Block total:** **`364.78s`** (`commitActiveExplicitTx` `204.04s = 55.94%`, `commitNativePlanObserved` `193.08s = 52.93%`, `finishInFlight` `2.69s = 0.74%`).
+
+## 39. Wave 32 OLTP Breakout (`#2231`, `tree-db/treedb@51e0366c`, Exclusive `host111` Alternating A/B)
+
+Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; durable local TCP loopback, `-default-engine document`, explicit `-format json` / `-format template-v1`, `-num-accounts 100000`, `-zipf 1.0`, `-warmup-secs 5 -test-secs 10`, `-check-balances=true -guarded-rebase=true`). Raw JSONs and `.pprof` files live locally under `results/q5_w32_host111/` (untracked; 0 files staged under `results/`). *(Stage 2 10-core Intel `host171` continuity pass was skipped because `host171` was busy with peer `-race` compute leases during closeout; no `host171` numbers are mixed into the tables below.)*
+
+- **Merged `tree-db/treedb` Wave 32 PRs (`main@51e0366c423abee6b2f2015fa5350fca2d2ee11f`):**
+  - `W32-1` (`#2232` / PR `#2236` → `05ead719e514dac02c8aa0ffab2e04da81835fab`): `popCompatibleNativeLocked` deps/effects budget + `cowFlatCombinerMaxGroupEntries` & `cowNativeFlatCombinerMaxRetainCap` `4096 → 20480`.
+  - `W32-2` (`#2233` / PR `#2237` → `20214e1f46ca4148c4c086a0c1dcebf83f13408b`): `template-v1` `notNullIncVerified` fast path.
+  - `W32-3` (`#2234` / PR `#2240` → `3934650a3d67e8e5074fd54bb6ebd7c6bda6310a`): `NativeJSONRead.rangeAbsent` + `StageReadCommittedRebaseBatchIndexedWithPreloadedDocs` with `RecordLockedReadDoc` provenance contract.
+  - `W32-4` (`#2235` / PR `#2243` → `51e0366c423abee6b2f2015fa5350fca2d2ee11f`): `memTable.rawDocs` with separate `rawChunks`/`partRawChunks` pool + `loadCollectionRowsByIDsWithOptions` / `loadCollectionRowsByIDsParallel` + guard-expansion 1-shot retry.
+  - Consolidated deferred `P2`/`MEDIUM` follow-ups (`9` items): `tree-db/treedb#2242`. Pre-existing out-of-scope bug filed: `tree-db/treedb#2238`.
+- **Binary SHA-256 digests (`results/q5_w32_host111/binaries.sha256`):**
+  - `treedb-pgwire-a80` (`a80bb04c`): `8962cda21650540a33fa7ec683ff70683799661944ad1a158c3f5274e19da9e1`
+  - `treedb-pgwire-w32` (`51e0366c`): `954059ca668778ed3e63e044f82186e810fd8a03e1ae22b1e6fed02a86464b3c`
+  - `pgwire-pipeline-bench` (`f82fcf2c`): `7c7e42bfe9113f9b5891c2595a5fb46073e741e7e4c167ac89b4fb8c014bb668`
+
+### 39a. Alternating Uninstrumented A/B Matrix (`host111`, `bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `a80_json_100M_c1_b4096` (`100M`, `json`) | 201,523.2 | 4,096.00 | 2,015,232 / 0 (`0.00%`, `0.0000%`) | 18.55 / 38.23 / 42.51 | 18.55 / 38.23 / 42.51 | 89,696,035 |
+| `w32_json_100M_c1_b4096` (`100M`, `json`) | **223,641.6** (`+11.0%`) | 4,096.00 | 2,236,416 / 0 (`0.00%`, `0.0000%`) | 16.56 / 37.24 / 40.89 | 16.56 / 37.24 / 40.89 | 88,450,164 |
+| `a80_json_100M_p16_b128_c4096` (`100M`, `json`) | 286,566.4 | 128.00 | 2,865,664 / 0 (`0.00%`, `0.0000%`) | 13.41 / 36.42 / 55.28 | 6.52 / 23.14 / 39.82 | 86,399,289 |
+| `w32_json_100M_p16_b128_c4096` (`100M`, `json`) | **294,400.0** (`+2.7%`) | 128.00 | 2,944,000 / 0 (`0.00%`, `0.0000%`) | 13.16 / 35.44 / 42.50 | 6.39 / 24.33 / 32.56 | 85,356,893 |
+| `a80_json_100M_p32_b256_c8192` (`100M`, `json`) | 299,892.3 | 241.19 | 2,998,923 / 0 (`0.00%`, `0.0000%`) | 19.84 / 110.33 / 192.03 | 17.74 / 107.59 / 190.42 | 85,410,834 |
+| `w32_json_100M_p32_b256_c8192` (`100M`, `json`) | **324,135.4** (`+8.1%`) | 248.38 | 3,241,354 / 0 (`0.00%`, `0.0000%`) | 25.44 / 50.49 / 59.43 | 23.85 / 48.74 / 55.48 | 84,004,226 |
+| `w32_json_100M_p32_b256_diag` (`100M`, `json`, pprof) | **315,246.2** | 248.87 | 3,152,462 / 0 (`0.00%`, `0.0000%`) | 25.52 / 61.72 / 113.99 | 23.93 / 60.27 / 111.97 | 84,868,649 |
+| `a80_json_100M_p64_b256_c16384` (`100M`, `json`) | 215,862.1 | 240.73 | 2,158,621 / 0 (`0.00%`, `0.0000%`) | 60.35 / 305.23 / 385.93 | 55.61 / 301.04 / 383.66 | 89,621,300 |
+| `w32_json_100M_p64_b256_c16384` (`100M`, `json`) | **263,943.5** (`+22.3%`) | 250.06 | 2,639,435 / 0 (`0.00%`, `0.0000%`) | 52.66 / 268.67 / 764.31 | 50.33 / 266.07 / 763.08 | 87,210,166 |
+| `a80_template_100M_p32_b256_c8192` (`100M`, `tv1`) | 164,436.7 | 241.39 | 1,644,367 / 0 (`0.00%`, `0.0000%`) | 33.92 / 250.62 / 380.84 | 31.13 / 243.28 / 380.21 | 91,999,417 |
+| `w32_template_100M_p32_b256_c8192` (`100M`, `tv1`) | **228,382.5** (`+38.9%`) | 247.89 | 2,283,825 / 0 (`0.00%`, `0.0000%`) | 36.45 / 73.92 / 94.91 | 34.76 / 67.29 / 93.94 | 87,766,602 |
+| `w32_tv1_100M_p32_b256_diag` (`100M`, `tv1`, pprof) | **230,145.8** | 248.48 | 2,301,458 / 0 (`0.00%`, `0.0000%`) | 36.71 / 61.39 / 87.14 | 34.89 / 57.81 / 85.45 | 88,392,603 |
+| `w32_json_1M_p32_b256_c4096_or2` (`1M`, `json`) | **168,865.9** | 161.38 | 1,677,438 / 11,221 (`0.66%`, `0.6645%`) | 22.00 / 62.87 / 102.12 | 20.02 / 61.80 / 96.47 | 8,682 |
+| `w32_json_1M_c1_b4096_or2` (`1M`, `json`) | **140,902.4** | 4,096.00 | 1,400,929 / 8,095 (`0.57%`, `0.5745%`) | 28.99 / 44.72 / 52.01 | 28.99 / 44.72 / 52.01 | 5,293 |
+
+### 39b. Wave 32 Diagnostic `pprof` Activation Proofs (`host111`, 5s CPU / Mutex / Block)
+
+- **CPU totals (`json` `315,246.2 TPS`, `tv1` `230,145.8 TPS`):**
+  - `json`: **`31.83s / 5s` = `6.37` active cores** (`636.50%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`5.34%`), `zstd.(*fastEncoder).EncodeNoHist` (`4.46%` flat / `4.68%` cum), `runtime.memclrNoHeapPointers` (`4.43%`), `aeshashbody` (`4.18%`), `runtime.memmove` (`2.20%`), `cmpbody` (`1.89%`), `runtime.findObject` (`1.82%`), `cowbtree.searchStringBytesWithSkip` (`1.76%` flat / `3.20%` cum).
+  - `template-v1`: **`32.67s / 5s` = `6.53` active cores** (`653.32%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`3.86%`), `runtime.memclrNoHeapPointers` (`3.73%`), `aeshashbody` (`3.46%`), `zstd.(*fastEncoder).EncodeNoHist` (`2.60%` flat / `2.91%` cum), `runtime.memmove` (`2.27%`), `runtime.scanObject` (`2.05%` flat / `6.49%` cum), `cmpbody` (`2.02%`), `cowbtree.searchStringBytesWithSkip` (`1.93%` flat / `3.09%` cum).
+- **`W32-1` (`#2236`):**
+  - `json` `mutex.pprof` total: **`6.70s`** (`6,699.77ms`, **`<= 8.0s` PASS**); `executeNativeCOWFlatCombinerGroup` cum: **`0.95s`** (`949.08ms`, `14.17%`, **`<= 2.0s` PASS**; `cow.writerMu` inlines under `sync.(*Mutex).Unlock`).
+  - `template-v1` `mutex.pprof` total: **`5.16s`** (`5,164.22ms`, **`<= 8.0s` PASS**); `executeNativeCOWFlatCombinerGroup` cum: **`0.37s`** (`374.36ms`, `7.25%`).
+- **`W32-2` (`#2237`):** `extractSchemaTupleFromTxDoc` on `template-v1` = **`0.00s` (`0` samples, `<= 0.05s` PASS)**; `extractTemplateV1` `0.46s` (`1.41%`).
+- **`W32-3` (`#2240`):** `Transaction.InsertBatch` = `0.17s` (`0.53%`), `NativeJSONRead.rangeAbsent` = `0.04s` (`0.13%`), `readFromViewLocked` = **`0.00s` (`0` samples, `<= 0.05s` PASS)**.
+- **`W32-4` (`#2243`):** `StageReadCommittedRebaseBatchIndexedWithPreloadedDocs` → `stageReadCommittedRebaseBatchIndexed` = `1.35s` (`4.24%`), `readFromViewLocked` = **`0.00s` (`0` samples, `<= 0.05s` PASS)** on both `json` and `template-v1`.
+- **Block totals:**
+  - `json`: **`543.50s`** (`commitActiveExplicitTx` `220.88s = 40.64%`, `commitNativePlanObserved` `217.56s = 40.03%`, `finishInFlight` `1.35s = 0.25%`).
+  - `template-v1`: **`432.77s`** (`runtime.selectgo` `209.32s = 48.37%`, `runtime.chanrecv1` `166.42s = 38.46%`).
