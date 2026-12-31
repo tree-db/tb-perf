@@ -5369,3 +5369,49 @@ Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NV
 - **Bonus `template-v1` profiles (Wave 31 opportunity):**
   - `w30_100M_p32_b256_diag` (`162,383.6 TPS`): `34.39s / 5s` (`6.88` active cores); `extractSchemaTupleFromTxDoc` **`5.58s` cum (`16.23%`)**, `extractTemplateV1` **`2.69s` cum (`7.82%`)**.
   - `w30_1M_p32_b256_diag` (`98,297.0 TPS`): `20.23s / 5s` (`4.05` active cores); `execParallelProjectedScan` **`0` samples (`0.00%`)**, `NativeJSONRead.VisitSortedBatch` `0.11s` (`0.54%`), `extractSchemaTupleFromTxDoc` **`2.67s` cum (`13.20%`)**, `extractTemplateV1` **`1.42s` cum (`7.02%`)**.
+
+## 38. Wave 31 OLTP Breakout — Alternating A/B (`#2217`, `tree-db/treedb@a80bb04c`, Exclusive `host171`)
+
+Measured via alternating uninstrumented A/B runs (`f11b3726` vs merged Wave 31 `a80bb04c`) on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64) under compute lease `clease_771e15c9aec46e8e` (`results/wave31_q4/`, untracked, `0` files tracked in git). All runs used `ENGINE = document` `-format json`, `-durability durable`, `-num-accounts 100000`, `-zipf 1.0`, `-warmup-secs 5 -test-secs 10`, `-check-balances=true -guarded-rebase=true`.
+
+*(Note: `host111` 16-core AMD was held by an exclusive `#2223` lease during Q4. The Wave 31 prototype on `host111` hit `202,240.0 TPS` `c=1, b=4096`, `294,352.0 TPS` `p=16, b=128`, and `297,462.9 TPS` / `300,652.8` diag `p=32, b=256`; a post-merge `host111` confirmation can be appended once `host111` clears.)*
+
+- **Merged `tree-db/treedb` Wave 31 PRs (`main@a80bb04c8d9a5b984e7e6cd6e03110698a50e8a0`, all 4 Round 1, 24/24 CI, 0 blocking findings):**
+  - `W31-1` (`#2218` / PR `#2225` → `a0e9cd7647bef1027f94ab821b21d58ad59ebaa9`): 64-slot atomic CommandWAL codec winner cache (stride 128; `-62.2%` `64KiB_Mixed_MinLZ` `52.3→19.8 µs/op`, `0 allocs/op`).
+  - `W31-2` (`#2219` / PR `#2222` → `ef4230660e45abae34b19a69069baff95eb0cfb8`): parallel `lookupOlderPrev` in `cowBulkBuildAppendParallel` across prebuilt, non-prebuilt, and compact paths.
+  - `W31-3` (`#2220` / PR `#2226` → `a80bb04c8d9a5b984e7e6cd6e03110698a50e8a0`): `replaceExistingPrimaryBatchNoResult` + `stageNativeInsert` `seekGE` range-gap fast path.
+  - `W31-4` (`#2221` / PR `#2224` → `0053e51e77dea79a6f53ab545d7b3dfb3bf60c20`): parallel Step A pre-pass on `cowWaveWorkerPool` (non-reentrant `runMu` guard + defensive `bytes.Clone`).
+  - Consolidated deferred `P2`/`MEDIUM` follow-ups (`7` items): `tree-db/treedb#2227`.
+- **Binary SHA-256 digests (`results/wave31_q4/binaries.sha256`):**
+  - `treedb-pgwire-base` (`f11b3726`): `db01e691358daf6b6e78f1a66d760b760f0ce5b818a2960842af595232cea215`
+  - `treedb-pgwire-w31` (`a80bb04c`): `c6b4d1ad59a68567b896a50c1ac9a9213abec8550c3bff4594bbe2791c65fa33`
+  - `pgwire-pipeline-bench` (`3a3f72da`): `9f3bc6b11bbc716a79f8beece1b230c3d4e0b3bc76df8b322ef3969b2a368758`
+
+### 38a. Alternating Uninstrumented A/B Matrix (`bal_ok=true`, `failed=0`, `40001=0`, `amb=0`)
+
+| Cell (`init` Denominator) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `batch` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|---:|
+| `base_100M_c1_b4096` (`100M`) | 149,504.0 | 4,096.00 | 1,495,040 / 0 (`0.00%`, `0.0000%`) | 25.78 / 44.47 / 53.81 | 25.78 / 44.47 / 53.81 | 92,958,532 |
+| `w31_100M_c1_b4096` (`100M`) | **172,032.0** (`+15.1%`) | 4,096.00 | 1,720,320 / 0 (`0.00%`, `0.0000%`) | 22.39 / 38.63 / 52.96 | 22.39 / 38.63 / 52.96 | 91,513,954 |
+| `base_100M_p16_b128_c4096` (`100M`) | 227,622.4 | 128.00 | 2,276,224 / 0 (`0.00%`, `0.0000%`) | 18.22 / 42.74 / 76.39 | 9.11 / 23.02 / 55.31 | 88,634,560 |
+| `w31_100M_p16_b128_c4096` (`100M`) | **231,012.8** (`+1.5%`) | 128.00 | 2,310,128 / 0 (`0.00%`, `0.0000%`) | 17.24 / 44.81 / 74.04 | 8.53 / 23.35 / 64.96 | 87,702,583 |
+| `base_100M_p32_b256_c8192` (`100M`) | 251,408.4 | 236.15 | 2,514,084 / 0 (`0.00%`, `0.0000%`) | 28.03 / 101.70 / 164.36 | 24.62 / 97.76 / 158.35 | 87,940,363 |
+| `w31_100M_p32_b256_c8192` (`100M`) | **266,758.3** (`+6.1%`) | 236.22 | 2,667,583 / 0 (`0.00%`, `0.0000%`) | 25.47 / 98.08 / 181.54 | 22.48 / 92.38 / 180.16 | 87,046,076 |
+| `w31_100M_p32_b256_diag` (`100M`, pprof) | **266,113.0** | 236.88 | 2,661,130 / 0 (`0.00%`, `0.0000%`) | 25.77 / 98.62 / 179.07 | 22.45 / 94.42 / 173.28 | 87,175,711 |
+| `base_100M_p64_b256_c16384` (`100M`) | 203,644.2 | 240.57 | 2,036,442 / 0 (`0.00%`, `0.0000%`) | 75.16 / 238.38 / 319.57 | 68.39 / 232.04 / 316.89 | 90,049,196 |
+| `w31_100M_p64_b256_c16384` (`100M`) | 201,069.0 (`-1.3%`) | 240.20 | 2,010,690 / 0 (`0.00%`, `0.0000%`) | 68.49 / 279.77 / 403.93 | 62.72 / 273.14 / 396.34 | 90,460,137 |
+| `base_1M_p32_b256_c4096_or1` (`1M`) | 118,589.6 | 139.42 | 1,179,480 / 6,416 (`0.54%`, `0.5410%`) | 32.06 / 80.80 / 104.38 | 29.07 / 78.75 / 100.14 | 336 |
+| `w31_1M_p32_b256_c4096_or1` (`1M`) | **129,308.1** (`+9.0%`) | 139.64 | 1,285,648 / 7,433 (`0.57%`, `0.5748%`) | 28.93 / 79.58 / 94.36 | 26.17 / 74.74 / 89.93 | 2,281 |
+| `w31_1M_p32_b256_c4096_or2` (`1M`) | **130,345.4** (`+9.9%` vs `base or=1`) | 143.69 | 1,295,572 / 7,882 (`0.60%`, `0.6047%`) | 28.21 / 85.11 / 254.43 | 25.13 / 78.19 / 196.16 | 1,345 |
+| `base_1M_c1_b4096_or1` (`1M`) | 108,134.4 | 4,096.00 | 1,075,365 / 5,979 (`0.55%`, `0.5529%`) | 37.66 / 55.60 / 61.76 | 37.66 / 55.60 / 61.76 | 2,865 |
+| `w31_1M_c1_b4096_or1` (`1M`) | **117,145.6** (`+8.3%`) | 4,096.00 | 1,165,121 / 6,335 (`0.54%`, `0.5408%`) | 35.14 / 50.38 / 57.86 | 35.14 / 50.38 / 57.86 | 10,672 |
+
+### 38b. Wave 31 Diagnostic `pprof` Activation Proof (`w31_100M_p32_b256_diag`, `266,113.0 TPS`, 5s CPU)
+
+- **CPU total:** **`32.55s / 5s` = `6.51` active cores** (`650.95%`). Top flat: `internal/runtime/maps.ctrlGroup.matchH2` (`7.68%`), `aeshashbody` (`3.84%`), `zstd.(*fastEncoder).EncodeNoHist` (`3.72%` flat / `4.27%` cum), `runtime.memclrNoHeapPointers` (`3.59%`).
+- **`W31-1` (`#2225`):** `tryEncodeCollectionInsertBatchMinLZWithLimitTo` = **`0.00s` (`0` samples, `< 0.05s` PASS)**. `tryEncodeCollectionInsertBatchZstdWithLimitTo` `2.01s` (`6.18%`).
+- **`W31-2` (`#2222`):** `cowBulkLookupOlderPrevParallel.func1` (via `runWaveTasks.func2`) = **`0.56s`** vs serial `cowBulkBuildAppendParallel.func1` `0.09s` (**`86.2%` on parallel workers, `> 80%` PASS**).
+- **`W31-3` (`#2226`):** `prefetchNativeBatchRowsWithOwnedIDs` = **`0.00s` (`0` samples)** and `touchNativeInsertRowTracked` = **`0.00s` (`0` samples, PASS)**; `replaceExistingPrimaryBatchNoResult` `1.68s` cum (`5.16%`).
+- **`W31-4` (`#2224`):** `PointChangedIn` on leader = **`0.00s` (`0` samples, `100%` offloaded: `0.56s` `func7.1` + `0.51s` `func7`)**; `RebaseWavePoint` = **`0.45s` `func7.1` / `0.60s` total (`75.0%` on `cowWaveWorkerPool`, `>= 75%` PASS; `0.15s` leader `inWorking` hot-key collisions)**.
+- **Mutex total:** **`38.30s`** (`commitNativePlanWithJournal` `32.99s = 86.15%`, `executeNativeCOWFlatCombinerGroup` `29.49s = 76.99%`).
+- **Block total:** **`364.78s`** (`commitActiveExplicitTx` `204.04s = 55.94%`, `commitNativePlanObserved` `193.08s = 52.93%`, `finishInFlight` `2.69s = 0.74%`).
