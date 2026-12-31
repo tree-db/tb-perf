@@ -210,6 +210,28 @@ Every post-D-wave cell exited `0`, verified persisted `CollectionMeta` (`20/20` 
 
 Full 20-cell matrices, latencies, disk sizes, `CollectionMeta` checks, binary SHA-256 digests, and `pprof` top tables are archived in Section 32 (baseline `306cee70`), Section 33 (post-PR-#1938 `1eec4467`), and Section 34 (post-D-wave `9dcca699`) of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Multi-Core OLTP & Wave-Parallel Breakout (`#2038`, `host171`, `tree-db/treedb@9aa56909`)
+
+Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64) after landing all 10 `#2038` implementation PRs (`#2050`, `#2058`, `#2061`, `#2062`, `#2067`, `#2070`, `#2134`, `#2136`, `#2146`, `#2154`) plus two profiling-driven fixes: `#2168` (`a63f0b39`, `O(N²)` → `O(N)` wave rebase index and 4,096 combiner limit skip) and `#2170` (`9aa56909`, `sqlSimpleIntGuard` fast path removing per-row `query.CompileExpr` recompilation).
+
+| Workload (Durable Local TCP, `host171`, `-check-balances=true`) | `row` (`FOR UPDATE`) | `doc/json` (`FOR UPDATE`) | `row` (`-guarded-rebase=true`) | `doc/json` (`-guarded-rebase=true`) | `doc/tv1` (`-guarded-rebase=true`) |
+|---|---:|---:|---:|---:|---:|
+| `batcher` `p4, b1024, c=1024` | 74,779.0 TPS* | 77,870.3 TPS | **88,925.2 TPS** (`+18.9%`) | **94,030.9 TPS** (`+20.8%`) | **73,428.7 TPS** (`+18.9%` vs `doc/tv1` `FOR UPDATE` `61,757.8`*) |
+| `batcher` `p16, b256, c=1024` | — | — | — | 86,837.9 TPS (`94,439.9` pprof, `2.63` cores) | — |
+| `batcher` `p32, b256, c=1024` | — | — | — | 88,468.3 TPS (`91,818.8` pprof, `2.57` cores) | — |
+| `batcher` `p32, b1024, c=1024` | — | — | 75,132.6 TPS | 83,154.4 TPS (`88,745.2` pprof, `2.52` cores) | 63,993.2 TPS |
+| `values` `c=1, b=1024` | 97,177.6 TPS* | 99,430.4 TPS* | 83,968.0 TPS | 84,889.6 TPS | 57,446.4 TPS |
+| `values` `c=1, b=4096` | **113,459.2 TPS** (`+3.7%` vs `9dcca699`) | **117,555.2 TPS** (`118,101.3` pprof) | 91,750.4 TPS (`2.13×` vs `c9cadd3e`†) | 91,340.8 TPS (`2.62×` vs `c9cadd3e`†) | 68,812.8 TPS (`2.51×` vs `c9cadd3e`†) |
+
+*\*Asterisked `FOR UPDATE` cells (including `doc/tv1` `FOR UPDATE` `batcher p4, b1024, c=1024` at `61,757.8 TPS`) are from the `a63f0b39` 20-cell baseline run in Section 35a of `docs/history/WAVE_LOG.md`; all other cells are from `9aa56909` (Section 35c). †Pre-`#2168` `c9cadd3e` numbers are recorded inline from the diagnostic `host171` pass captured immediately before PR `#2168` (Section 35e). Every cell passed `balance_verified=true` (`SUM(balance) == 100,000,000,000`), `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0`.*
+
+- **Hardware utilization (`CPU_s / 6.00s` on 10-core `host171`):** `doc_tv1_1tx_c64` reached **`4.48` active cores** (raw `pprof` `448.47%`), and `-guarded-rebase=true` batched waves scaled from **`1.15` active cores** (`FOR UPDATE`) to **`2.10–2.63` active cores** post-`#2170` (`3.37` cores pre-`#2170` before removing GC overhead).
+- **Profiling wins (`#2168` + `#2170`, binary `MiB`/`GiB` units):** `buildWaveRebasePlanLocked` dropped from **`60.39%` CPU (`3.75s / 6.21s`)** in the pre-`#2168` diagnostic `doc_json_gr_val_c1_b4096` profile to `<= 0.60%` at `a63f0b39` and `0` samples at `9aa56909`. Across the five guarded-rebase profiles, `sql.newTxWhereEvaluator` + `query.CompileExpr` dropped from **`1.67–5.46 GiB / 6s` (`61.7%–69.5%` of `alloc_space`)** to **`0` samples** — cutting total `alloc_space` by **`−62.0%` to `−68.7%`** (`p16_b256`: `8.31 → 3.16 GiB`, `−62.0%`; `p32_b256`: `8.55 → 3.11 GiB`, `−63.6%`; `p32_b1024`: `7.39 → 2.46 GiB`, `−66.8%`; `val_c1_b4096`: `2.71 → 0.96 GiB`, `−64.6%`; `p4_b1024`: `6.29 → 1.97 GiB`, `−68.7%`).
+- **Remaining single-stream and allocation headroom:** Single-connection `SQL VALUES c=1, b=4096` (`117,555.2 TPS` `document/json`, `113,459.2 TPS` `row`) trails the `postgres:16` `host171` reference (`180,683.6 TPS`, Section 35f), with single-stream time concentrated in `commitNativeLocked` (`38.59%` cum CPU) and `execDirectCore` (`28.46%` cum CPU). On `9aa56909` guarded-rebase `alloc_space` (`%` of total `alloc_space`), the largest remaining contributors are `sql.extractSchemaTupleFromTxDoc` (`13.4%–16.1%` `cum` across all five guarded-rebase profiles), `nativeJSONLogicalGroup.LookupPrimaryDoc` (`9.95%–13.86%` flat on `p16/p32`; `4.89%` on `p4_b1024`), and `newRowFieldProjectorWithBounds` (`6.25%–7.94%` `cum` across all five guarded-rebase profiles).
+- **Separate concurrency issue:** `tree-db/treedb#2169` tracks a pre-existing lost update in concurrent autocommit `UPDATE ... FROM` statements reproduced on unmodified `a63f0b39`; explicit `READ COMMITTED` transactions used by `tb-perf` are unaffected.
+
+Full 20-cell `FOR UPDATE`, `1-tx` concurrency sweep, post-`#2170` 28-cell matrix, `pprof` CPU/mutex/`alloc_space` digests, and binary SHA-256 hashes are archived in Section 35 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
