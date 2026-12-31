@@ -293,6 +293,31 @@ Measured on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NV
 
 Full Wave 30 tables (`document/json`, `ENGINE = row`, bonus `document/template-v1`), exact 4dp rejection ratios, latencies, balance checks, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 37 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 31 OLTP Breakout (`#2217`, `host171` Alternating A/B, `tree-db/treedb@a80bb04c`)
+
+Measured via alternating uninstrumented A/B runs (`f11b3726` vs merged Wave 31 `a80bb04c`) on exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; `ENGINE = document` `-format json`, durable local TCP loopback, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, 5s warmup + 10s test) after merging all four Wave 31 `tree-db/treedb` PRs: `W31-1` (`#2225` `a0e9cd76`, 64-slot CommandWAL codec winner cache, `-62.2%` `64KiB_Mixed_MinLZ`), `W31-2` (`#2222` `ef423066`, parallel `lookupOlderPrev` in `cowBulkBuildAppendParallel`), `W31-3` (`#2226` `a80bb04c`, `replaceExistingPrimaryBatchNoResult` + `stageNativeInsert` `seekGE` range-gap fast path), and `W31-4` (`#2224` `0053e51e`, parallel Step A pre-pass on `cowWaveWorkerPool`). **Hardware & denominator note:** `host171` (10-core Intel) numbers below are strictly separated from `host111` (16-core AMD) `postgres:16` / `tigerbeetle:0.16.78` baselines, and `100M` (`0.0000%` rej) vs `1M` (`~0.54%–0.60%` rej) initial-balance denominators are kept explicitly labeled. *(16-core `host111` was held by an exclusive `#2223` lease during Q4; for reference, the Wave 31 prototype on `host111` reached `202,240.0 TPS` `c=1, b=4096`, `294,352.0 TPS` `p=16, b=128`, and `297,462.9 TPS` / `300,652.8` diag `p=32, b=256`.)*
+
+| Workload (`host171`, `document/json`, Durable TCP, `bal_ok=true`) | `init` | W30 Base (`f11b3726`) | W31 (`a80bb04c`) | Delta | Rej % (4dp) | W31 `tx` `p50 / p99 / p999` (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` | `100M` | 149,504.0 | **172,032.0** | **`+15.1%`** | `0.0000%` | 22.39 / 38.63 / 52.96 |
+| `batcher` `p=16, b=128, c=4096` | `100M` | 227,622.4 | **231,012.8** | `+1.5%` | `0.0000%` | 17.24 / 44.81 / 74.04 |
+| `batcher` `p=32, b=256, c=8192` | `100M` | 251,408.4 | **266,758.3** | **`+6.1%`** | `0.0000%` | 25.47 / 98.08 / 181.54 |
+| `batcher` `p=64, b=256, c=16384` | `100M` | 203,644.2 | 201,069.0 | `-1.3%` | `0.0000%` | 68.49 / 279.77 / 403.93 |
+| `batcher` `p=32, b=256, c=4096` (`or=1`, native autocommit) | `1M` | 118,589.6 | **129,308.1** | **`+9.0%`** | `0.5748%` | 28.93 / 79.58 / 94.36 |
+| `batcher` `p=32, b=256, c=4096` (`or=2`, native autocommit) | `1M` | — | **130,345.4** | `+9.9%` vs `or=1` | `0.6047%` | 28.21 / 85.11 / 254.43 |
+| `values` `c=1, b=4096` (`or=1`, native autocommit) | `1M` | 108,134.4 | **117,145.6** | **`+8.3%`** | `0.5408%` | 35.14 / 50.38 / 57.86 |
+
+*(Every cell passed `balance_verified=true`, `failed=0`, `conflict_40001=0`, and `ambiguous_commits=0`. `100M c=1, b=4096` cleared the `host171` `>= 165K` target at `172.0K TPS`; `100M p=32, b=256` hit `266.8K TPS` (`266.1K` diag) on 10-core Intel `host171`.)*
+
+- **5s diagnostic `pprof` activation proof (`w31_100M_p32_b256_diag`, `266,113.0 TPS`, `6.51` active cores = `32.55s / 5s`, `-block-profile-rate=10000 -mutex-profile-fraction=1`) — 4/4 PRs verified active:**
+  - **`W31-1`:** `tryEncodeCollectionInsertBatchMinLZWithLimitTo` = **`0.00s` (`0` samples, `< 0.05s` PASS)**.
+  - **`W31-2`:** `cowBulkLookupOlderPrevParallel.func1` (on `cowWaveWorkerPool`) = **`0.56s`** vs serial `cowBulkBuildAppendParallel.func1` `0.09s` (**`86.2%` on workers, `> 80%` PASS**).
+  - **`W31-3`:** `prefetchNativeBatchRowsWithOwnedIDs` = **`0.00s` (`0` samples)** and `touchNativeInsertRowTracked` = **`0.00s` (`0` samples, PASS)**.
+  - **`W31-4`:** `PointChangedIn` on leader = **`0.00s` (`0` samples, 100% offloaded: `0.56s` `func7.1` + `0.51s` `func7`)**, and `RebaseWavePoint` = **`0.45s / 0.60s` (`75.0%` on `cowWaveWorkerPool`, `>= 75%` PASS)**.
+  - `mutex.pprof` total `38.30s` (`executeNativeCOWFlatCombinerGroup` `29.49s = 76.99%`); `block.pprof` total `364.78s` (`commitActiveExplicitTx` `204.04s = 55.94%`, `commitNativePlanObserved` `193.08s = 52.93%`, `finishInFlight` `2.69s = 0.74%`).
+
+Full Wave 31 alternating A/B tables, exact latencies, `min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 38 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
