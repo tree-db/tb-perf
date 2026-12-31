@@ -287,6 +287,124 @@ func buildUpdateFromValuesSQL(sortedIDs []uint64, deltas map[uint64]int64) strin
 	return sb.String()
 }
 
+// buildGuardedUpdateFromValuesSQL builds a single PK-point-lookup
+// UPDATE ... FROM (VALUES ...) statement guarded by accounts.balance + v.delta >= 0
+// for unique sorted (id, net_delta) pairs, omitting zero-delta entries.
+func buildGuardedUpdateFromValuesSQL(sortedIDs []uint64, deltas map[uint64]int64) string {
+	base := buildUpdateFromValuesSQL(sortedIDs, deltas)
+	if base == "" {
+		return ""
+	}
+	return base + " AND accounts.balance + v.delta >= 0"
+}
+
+type guardedBatchDeltas struct {
+	deltas        map[uint64]int64
+	minDips       map[uint64]int64
+	sortedIDs     []uint64
+	needMinDip    bool
+	forceFallback bool
+}
+
+// coalesceGuardedBatchDeltas computes per-account sequential prefix sums (netDelta, minDip)
+// across batch, where minDip = min(0, min_i runningDelta_i) evaluated on every debit before
+// any subsequent credit (matching planBatch's exact sequential check, including self-transfers).
+// Accounts with netDelta != 0 || minDip < 0 are kept sorted by ID.
+// needMinDip is true iff any kept account has minDip < 0 && minDip < netDelta.
+// forceFallback is true if an intermediate minDip overflows int64 (caller must fall back to
+// SELECT ... FOR UPDATE for exact planBatch equivalence).
+func coalesceGuardedBatchDeltas(batch []transfer) (guardedBatchDeltas, error) {
+	type acctState struct {
+		running *big.Int
+		minDip  *big.Int
+	}
+	accum := make(map[uint64]*acctState, len(batch))
+	get := func(id uint64) *acctState {
+		st := accum[id]
+		if st == nil {
+			st = &acctState{running: new(big.Int), minDip: new(big.Int)}
+			accum[id] = st
+		}
+		return st
+	}
+	for _, t := range batch {
+		src := get(t.src)
+		src.running.Sub(src.running, big.NewInt(t.amt))
+		if src.running.Cmp(src.minDip) < 0 {
+			src.minDip.Set(src.running)
+		}
+
+		dst := get(t.dst)
+		dst.running.Add(dst.running, big.NewInt(t.amt))
+		if dst.running.Cmp(dst.minDip) < 0 {
+			dst.minDip.Set(dst.running)
+		}
+	}
+	out := guardedBatchDeltas{
+		deltas:    make(map[uint64]int64, len(accum)),
+		minDips:   make(map[uint64]int64, len(accum)),
+		sortedIDs: make([]uint64, 0, len(accum)),
+	}
+	for id, st := range accum {
+		if st.running.Sign() == 0 && st.minDip.Sign() >= 0 {
+			continue
+		}
+		if !st.running.IsInt64() {
+			return guardedBatchDeltas{}, fmt.Errorf("net delta for account %d overflows int64: %s", id, st.running.String())
+		}
+		if !st.minDip.IsInt64() {
+			out.forceFallback = true
+			continue
+		}
+		d := st.running.Int64()
+		md := st.minDip.Int64()
+		if d == 0 && md >= 0 {
+			continue
+		}
+		if md < 0 && md < d {
+			out.needMinDip = true
+		}
+		out.deltas[id] = d
+		out.minDips[id] = md
+		out.sortedIDs = append(out.sortedIDs, id)
+	}
+	if out.forceFallback {
+		return guardedBatchDeltas{forceFallback: true}, nil
+	}
+	slices.Sort(out.sortedIDs)
+	return out, nil
+}
+
+// buildGuardedUpdateSQL builds either the 2-column (id, delta) guarded UPDATE when
+// no kept account dips below its net delta, or the 3-column (id, delta, min_dip)
+// guarded UPDATE (including delta == 0 rows with min_dip < 0) so that the guard
+// matches sequential planBatch overdraft semantics exactly.
+func buildGuardedUpdateSQL(gd guardedBatchDeltas) string {
+	if len(gd.sortedIDs) == 0 || gd.forceFallback {
+		return ""
+	}
+	if !gd.needMinDip {
+		return buildGuardedUpdateFromValuesSQL(gd.sortedIDs, gd.deltas)
+	}
+	var sb strings.Builder
+	sb.Grow(160 + len(gd.sortedIDs)*24)
+	sb.WriteString("UPDATE accounts SET balance = balance + v.delta FROM (VALUES ")
+	for i, id := range gd.sortedIDs {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('(')
+		sb.WriteString(strconv.FormatUint(id, 10))
+		sb.WriteByte(',')
+		sb.WriteString(strconv.FormatInt(gd.deltas[id], 10))
+		sb.WriteByte(',')
+		sb.WriteString(strconv.FormatInt(gd.minDips[id], 10))
+		sb.WriteByte(')')
+	}
+	sb.WriteString(") AS v(id, delta, min_dip) WHERE accounts.id = v.id AND accounts.balance + v.min_dip >= 0")
+	return sb.String()
+}
+
 func buildMultiRowInsertSQL(accepted []transfer) string {
 	var sb strings.Builder
 	sb.Grow(64 + len(accepted)*24)

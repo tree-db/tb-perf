@@ -5121,3 +5121,120 @@ Exclusive `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux am
 **Targeted D1–D4 allocators eliminated (0 samples in unfiltered `alloc_space` dumps):** `templateV1EncoderShapeCache.insert` (was `650.11 MiB` on `doc_tv1_bat_c1024`, `190.18 MiB` on `doc_tv1_1tx_c64`), `encoding/json.NewDecoder` + `(*Decoder).refill` (was `590.75 MiB` combined on `doc_json_bat_c1024`), `sanitizeForBSON` + `bson.MarshalExtJSON` + `bson.init.func7` (was `360.09 MiB` flat + `685.57 MiB` `cum` + `302.03 MiB` flat on `doc_bson_bat_c1024`).
 
 Top flat CPU symbols now reflect memtable/hash/runtime work: `doc_tv1_bat_c1024` (`matchH2` `5.12%`, `cowDeltaFindSkip` `3.95%` flat / `7.91%` `cum`, `cmpbody` `3.66%`), `doc_json_bat_c1024` (`cmpbody` `6.67%`, `matchH2` `4.93%`, `aeshashbody` `3.48%`, `cowDeltaFindSkip` `3.33%` flat / `7.68%` `cum`), `doc_bson_bat_c1024` (`matchH2` `4.59%`, `cmpbody` `3.85%`, `cowDeltaFindSkip` `2.96%` flat / `5.18%` `cum`), and `doc_tv1_1tx_c64` (`linux.Syscall6` `12.95%`, `runtime.futex` `2.04%`, `memclrNoHeapPointers` `1.19%`). Remaining `template-v1` and `bson` headroom is concentrated in `patchGeneralBuilder.buildPatchedObject` / `newReadFromCapture` (awaiting peer PR `#1918`), `TemplateV1Encoder.includeTemplateV1Record`, and `reflect`-based `bson.Marshal` / `mapCodec`.
+
+---
+
+## 35. Multi-Core OLTP & Wave-Parallel COW Breakout Qualification (`tree-db/treedb#2038`, `tree-db/tb-perf#37`, `host171`)
+
+Exclusive bare-metal `host171` (10-core Intel Core Ultra 5 225F, 30 GiB RAM, NVMe, Linux amd64; `clease_5c32260f43339251` and `clease_1231ce47bc92616f`).
+- **Merged `tree-db/treedb` PRs (12 total):** `#2058` (`W1` `492cd4da`), `#2050` (`W2` `2613b154`), `#2061` (`P5` `7a61d210`), `#2062` (`R1` `8277e0e0`), `#2070` (`W3` `3c35a2f6`), `#2067` (`C1` `8fe5ce5e`), `#2136` (`B1` `4d9e6023`), `#2146` (`B2` `b7a040b0`), `#2134` (`R2` `d169a261`), `#2154` (`C2` `c9cadd3e`), plus two surgical `Q1`-driven blocker fixes: `#2168` (`a63f0b39`, `O(N²)` → `O(N)` wave rebase index & 4,096 combiner limit skip) and `#2170` (`9aa56909`, `sqlSimpleIntGuard` fast path eliminating per-row `query.CompileExpr` recompilation).
+- **Incidental pre-existing bug filed:** [tree-db/treedb#2169](https://github.com/tree-db/treedb/issues/2169) (concurrent autocommit `UPDATE ... FROM (VALUES ...)` lost update on unmodified `a63f0b39`; explicit `READ COMMITTED` transactions used by `tb-perf` are unaffected and conserved `100,000,000,000` on every cell).
+- **Client SHA:** `tree-db/tb-perf` branch `bench/37-guarded-rebase-client` (`c77b2329847e49ecc98b851845a65da6fd624f01`, opt-in `-guarded-rebase=true` with exact `min_dip` guard and rollback+fallback on partial update / `40001`).
+- **Binary SHA-256 digests (`results/multicore_breakout_wave_v3/binaries.sha256`, untracked):**
+  - `pgwire-bench`: `a2072916f202dcf7317e5e1679fdb553a1a5b9323eb5c02ffe3dab8a53adc43e`
+  - `pgwire-pipeline-bench`: `bbdb9173333f67c5c29ebad8cc87427e500d91692ec7957658f5949b8ab18701`
+  - `seed_schema`: `848458d5cb69ae839cc8f168281d2ebc315049348b338bd2c0284a5ad10fcdca`
+  - `treedb-pgwire`: `426ed10d7d1412c23ed8fbc3cb9fd30806c7fc241701bcd0e1d314df12cbdddc`
+  - `treedb-pgwire-pprof`: `22081cfeec924dc217e7372dcde3520521d03817cd7d8d318ddbc5aec85c1b20`
+
+### 35a. Baseline 20-Cell `FOR UPDATE` Matrix (`tree-db/treedb@a63f0b39`, Durable Local TCP, 100k Accounts, Zipf `1.0`, 3s Warmup + 10s Test)
+
+| Cell | TPS | Comp / Rej (`Rej %`, 4dp) | Fail / `40001` / Ambig | `bal_ok` | `p50 / p99 / p999` (µs) | `effB` | Dir (MiB) | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `row_template_v1_1tx_c64` | **17,532.0** | 175,320 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 906 / 21,154 / 41,598 | — | 80.07 | FOR UPDATE |
+| `doc_template_v1_1tx_c64` | **14,911.0** | 149,110 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,222 / 20,643 / 43,955 | — | 14.99 | FOR UPDATE |
+| `doc_json_1tx_c64` | **17,257.7** | 172,577 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,231 / 18,177 / 59,366 | — | 21.60 | FOR UPDATE |
+| `doc_bson_1tx_c64` | **17,030.5** | 170,305 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,236 / 18,716 / 36,518 | — | 20.34 | FOR UPDATE |
+| `row_template_v1_val_c1_b1024` | **97,177.6** | 967,021 / 4,755 (`0.49%`, `0.4893%`) | 0 / 0 / 0 | `true` | 10,028 / 15,375 / 39,248 | 1,024.00 | 44.12 | FOR UPDATE |
+| `doc_template_v1_val_c1_b1024` | **80,998.4** | 805,946 / 4,038 (`0.50%`, `0.4985%`) | 0 / 0 / 0 | `true` | 11,911 / 19,776 / 37,768 | 1,024.00 | 40.89 | FOR UPDATE |
+| `doc_json_val_c1_b1024` | **99,430.4** | 989,338 / 4,966 (`0.50%`, `0.4994%`) | 0 / 0 / 0 | `true` | 9,803 / 15,686 / 35,915 | 1,024.00 | 37.56 | FOR UPDATE |
+| `doc_bson_val_c1_b1024` | **80,384.0** | 800,128 / 3,712 (`0.46%`, `0.4618%`) | 0 / 0 / 0 | `true` | 12,165 / 18,818 / 35,647 | 1,024.00 | 37.74 | FOR UPDATE |
+| `row_template_v1_val_c1_b4096` | **112,230.4** | 1,116,127 / 6,177 (`0.55%`, `0.5504%`) | 0 / 0 / 0 | `true` | 35,155 / 53,747 / 59,058 | 4,096.00 | 47.71 | FOR UPDATE |
+| `doc_template_v1_val_c1_b4096` | **94,617.6** | 941,714 / 4,462 (`0.47%`, `0.4716%`) | 0 / 0 / 0 | `true` | 41,882 / 60,118 / 65,895 | 4,096.00 | 48.77 | FOR UPDATE |
+| `doc_json_val_c1_b4096` | **116,736.0** | 1,161,099 / 6,261 (`0.54%`, `0.5363%`) | 0 / 0 / 0 | `true` | 33,666 / 50,502 / 54,031 | 4,096.00 | 43.55 | FOR UPDATE |
+| `doc_bson_val_c1_b4096` | **97,075.2** | 966,608 / 4,144 (`0.43%`, `0.4269%`) | 0 / 0 / 0 | `true` | 40,603 / 61,648 / 64,085 | 4,096.00 | 44.73 | FOR UPDATE |
+| `row_template_v1_bat_p4_b1024_c1024` | **74,779.0** | 744,894 / 2,896 (`0.39%`, `0.3873%`) | 0 / 0 / 0 | `true` | 13,438 / 21,943 / 32,237 | 253.83 | 38.90 | FOR UPDATE |
+| `doc_template_v1_bat_p4_b1024_c1024` | **61,757.8** | 615,310 / 2,268 (`0.37%`, `0.3672%`) | 0 / 0 / 0 | `true` | 16,250 / 27,705 / 54,928 | 253.63 | 35.24 | FOR UPDATE |
+| `doc_json_bat_p4_b1024_c1024` | **77,202.6** | 768,560 / 3,466 (`0.45%`, `0.4489%`) | 0 / 0 / 0 | `true` | 12,971 / 21,700 / 51,125 | 253.37 | 31.66 | FOR UPDATE |
+| `doc_bson_bat_p4_b1024_c1024` | **63,553.0** | 633,457 / 2,073 (`0.33%`, `0.3262%`) | 0 / 0 / 0 | `true` | 15,829 / 25,321 / 33,523 | 253.91 | 32.27 | FOR UPDATE |
+| `row_template_v1_bat_p4_b1024_c4096` | **95,133.7** | 946,552 / 4,785 (`0.50%`, `0.5030%`) | 0 / 0 / 0 | `true` | 41,863 / 69,499 / 81,948 | 987.89 | 43.66 | FOR UPDATE |
+| `doc_template_v1_bat_p4_b1024_c4096` | **78,509.8** | 782,177 / 2,921 (`0.37%`, `0.3721%`) | 0 / 0 / 0 | `true` | 51,087 / 72,993 / 81,534 | 987.54 | 40.16 | FOR UPDATE |
+| `doc_json_bat_p4_b1024_c4096` | **97,434.9** | 969,379 / 4,970 (`0.51%`, `0.5101%`) | 0 / 0 / 0 | `true` | 40,893 / 63,103 / 73,671 | 990.19 | 37.07 | FOR UPDATE |
+| `doc_bson_bat_p4_b1024_c4096` | **78,450.4** | 781,463 / 3,041 (`0.39%`, `0.3876%`) | 0 / 0 / 0 | `true` | 50,870 / 72,999 / 81,703 | 981.86 | 37.25 | FOR UPDATE |
+
+### 35b. Unbatched `1-tx-per-SQL` Concurrency Sweep (`tree-db/treedb@a63f0b39`, Durable Local TCP)
+
+| Cell | TPS | Comp / Rej (`Rej %`, 4dp) | Fail / `40001` / Ambig | `bal_ok` | `p50 / p99 / p999` (µs) | `effB` | Dir (MiB) | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `row_1tx_c1` | **2,501.2** | 25,012 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 385 / 543 / 1,821 | — | 7.12 | 1-tx |
+| `row_1tx_c256` | **16,524.0** | 165,240 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,280 / 100,386 / 117,536 | — | 14.20 | 1-tx |
+| `row_1tx_c1024` | **14,395.2** | 143,952 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,242 / 470,240 / 496,663 | — | 12.16 | 1-tx |
+| `doc_tv1_1tx_c1` | **2,348.6** | 23,486 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 408 / 635 / 1,499 | — | 7.73 | 1-tx |
+| `doc_tv1_1tx_c256` | **15,057.1** | 150,571 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,247 / 115,472 / 146,206 | — | 15.89 | 1-tx |
+| `doc_tv1_1tx_c1024` | **13,090.3** | 130,903 / 0 (`0.00%`, `0.0000%`) | 0 / 0 / 0 | `true` | 2,227 / 524,061 / 537,197 | — | 18.28 | 1-tx |
+
+### 35c. Final Post-`#2168` + `#2170` Matrix (`tree-db/treedb@9aa56909`, Durable Local TCP, `-check-balances=true`)
+
+| Cell | TPS | Comp / Rej (`Rej %`, 4dp) | Fail / `40001` / Ambig | `bal_ok` | `p50 / p99 / p999` (µs) | `effB` | Dir (MiB) | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| `doc_json_bat_p4_b1024_c1024` | **77,870.3** | 774,987 / 3,716 (`0.48%`, `0.4772%`) | 0 / 0 / 0 | `true` | 12,955 / 17,943 / 25,848 | 253.90 | 31.89 | FOR UPDATE |
+| `doc_json_bat_p4_b1024_c4096` | **97,103.5** | 966,507 / 4,528 (`0.47%`, `0.4663%`) | 0 / 0 / 0 | `true` | 41,039 / 62,593 / 78,511 | 987.83 | 37.12 | FOR UPDATE |
+| `doc_json_gr_bat_p16_b1024_c1024` | **81,639.2** | 811,795 / 4,597 (`0.56%`, `0.5631%`) | 0 / 0 / 0 | `true` | 11,882 / 45,107 / 97,972 | 109.91 | 104.92 | guarded-rebase |
+| `doc_json_gr_bat_p16_b1024_c4096` | **87,593.1** | 871,316 / 4,615 (`0.53%`, `0.5269%`) | 0 / 0 / 0 | `true` | 45,366 / 101,777 / 200,831 | 229.96 | 41.14 | guarded-rebase |
+| `doc_json_gr_bat_p16_b256_c1024` | **86,837.9** | 863,628 / 4,751 (`0.55%`, `0.5471%`) | 0 / 0 / 0 | `true` | 11,426 / 29,331 / 42,842 | 107.30 | 107.97 | guarded-rebase |
+| `doc_json_gr_bat_p32_b1024_c1024` | **83,154.4** | 826,856 / 4,688 (`0.56%`, `0.5638%`) | 0 / 0 / 0 | `true` | 11,900 / 34,330 / 59,045 | 111.14 | 104.58 | guarded-rebase |
+| `doc_json_gr_bat_p32_b1024_c4096` | **84,207.8** | 838,089 / 3,989 (`0.47%`, `0.4737%`) | 0 / 0 / 0 | `true` | 46,286 / 105,259 / 228,175 | 137.12 | 42.55 | guarded-rebase |
+| `doc_json_gr_bat_p32_b256_c1024` | **88,468.3** | 880,140 / 4,543 (`0.51%`, `0.5135%`) | 0 / 0 / 0 | `true` | 11,163 / 28,513 / 43,725 | 108.36 | 108.07 | guarded-rebase |
+| `doc_json_gr_bat_p4_b1024_c1024` | **94,030.9** | 935,489 / 4,820 (`0.51%`, `0.5126%`) | 0 / 0 / 0 | `true` | 10,733 / 34,192 / 66,413 | 215.42 | 41.16 | guarded-rebase |
+| `doc_json_gr_val_c1_b1024` | **84,889.6** | 844,895 / 4,001 (`0.47%`, `0.4713%`) | 0 / 0 / 0 | `true` | 12,181 / 18,849 / 39,529 | 1,024.00 | 34.77 | guarded-rebase |
+| `doc_json_gr_val_c1_b4096` | **91,340.8** | 908,230 / 5,178 (`0.57%`, `0.5669%`) | 0 / 0 / 0 | `true` | 44,410 / 60,194 / 62,216 | 4,096.00 | 36.84 | guarded-rebase |
+| `doc_json_val_c1_b4096` | **117,555.2** | 1,169,461 / 6,091 (`0.52%`, `0.5181%`) | 0 / 0 / 0 | `true` | 33,329 / 54,426 / 60,397 | 4,096.00 | 43.72 | FOR UPDATE |
+| `doc_tv1_gr_bat_p16_b1024_c1024` | **63,161.2** | 629,121 / 2,491 (`0.39%`, `0.3944%`) | 0 / 0 / 0 | `true` | 15,256 / 55,371 / 105,222 | 107.80 | 51.77 | guarded-rebase |
+| `doc_tv1_gr_bat_p16_b1024_c4096` | **66,953.4** | 666,350 / 3,184 (`0.48%`, `0.4756%`) | 0 / 0 / 0 | `true` | 58,002 / 190,226 / 446,342 | 226.04 | 44.80 | guarded-rebase |
+| `doc_tv1_gr_bat_p32_b1024_c1024` | **63,993.2** | 637,706 / 2,226 (`0.35%`, `0.3478%`) | 0 / 0 / 0 | `true` | 14,817 / 63,164 / 93,906 | 109.02 | 47.81 | guarded-rebase |
+| `doc_tv1_gr_bat_p32_b1024_c4096` | **59,637.3** | 593,512 / 2,861 (`0.48%`, `0.4797%`) | 0 / 0 / 0 | `true` | 64,593 / 168,896 / 308,517 | 130.64 | 32.32 | guarded-rebase |
+| `doc_tv1_gr_bat_p4_b1024_c1024` | **73,428.7** | 731,036 / 3,251 (`0.44%`, `0.4427%`) | 0 / 0 / 0 | `true` | 13,566 / 43,565 / 64,410 | 224.55 | 33.00 | guarded-rebase |
+| `doc_tv1_gr_val_c1_b1024` | **57,446.4** | 571,549 / 2,915 (`0.51%`, `0.5074%`) | 0 / 0 / 0 | `true` | 18,011 / 28,497 / 51,072 | 1,024.00 | 34.18 | guarded-rebase |
+| `doc_tv1_gr_val_c1_b4096` | **68,812.8** | 685,888 / 2,240 (`0.33%`, `0.3255%`) | 0 / 0 / 0 | `true` | 60,126 / 79,891 / 87,737 | 4,096.00 | 37.65 | guarded-rebase |
+| `doc_tv1_val_c1_b4096` | **95,027.2** | 946,300 / 3,972 (`0.42%`, `0.4180%`) | 0 / 0 / 0 | `true` | 41,750 / 58,103 / 68,373 | 4,096.00 | 48.94 | FOR UPDATE |
+| `row_gr_bat_p16_b1024_c1024` | **77,677.5** | 773,143 / 3,632 (`0.47%`, `0.4676%`) | 0 / 0 / 0 | `true` | 12,559 / 40,507 / 86,680 | 112.02 | 51.69 | guarded-rebase |
+| `row_gr_bat_p16_b1024_c4096` | **83,185.8** | 827,782 / 4,076 (`0.49%`, `0.4900%`) | 0 / 0 / 0 | `true` | 47,435 / 105,237 / 151,362 | 235.85 | 45.30 | guarded-rebase |
+| `row_gr_bat_p32_b1024_c1024` | **75,132.6** | 747,235 / 4,091 (`0.54%`, `0.5445%`) | 0 / 0 / 0 | `true` | 13,368 / 31,733 / 77,691 | 111.29 | 51.81 | guarded-rebase |
+| `row_gr_bat_p32_b1024_c4096` | **74,810.2** | 744,214 / 3,888 (`0.52%`, `0.5197%`) | 0 / 0 / 0 | `true` | 51,638 / 123,583 / 177,946 | 131.82 | 51.15 | guarded-rebase |
+| `row_gr_bat_p4_b1024_c1024` | **88,925.2** | 884,618 / 4,634 (`0.52%`, `0.5211%`) | 0 / 0 / 0 | `true` | 11,464 / 32,536 / 68,491 | 223.43 | 46.19 | guarded-rebase |
+| `row_gr_val_c1_b1024` | **83,968.0** | 835,528 / 4,152 (`0.49%`, `0.4945%`) | 0 / 0 / 0 | `true` | 12,519 / 18,416 / 36,001 | 1,024.00 | 41.91 | guarded-rebase |
+| `row_gr_val_c1_b4096` | **91,750.4** | 913,199 / 4,305 (`0.47%`, `0.4692%`) | 0 / 0 / 0 | `true` | 44,640 / 65,285 / 83,256 | 4,096.00 | 38.94 | guarded-rebase |
+| `row_val_c1_b4096` | **113,459.2** | 1,129,335 / 5,257 (`0.46%`, `0.4633%`) | 0 / 0 / 0 | `true` | 34,571 / 52,352 / 64,351 | 4,096.00 | 47.99 | FOR UPDATE |
+
+### 35d. Paired 6s `pprof` Diagnostics (`9aa56909`, `host171`, `SetMutexProfileFraction=10`, 2s Warmup + 12s Test)
+
+| Profile | TPS | CPU Total (Active Cores) | `alloc_space` Total | Mutex Total | Key Observation |
+|---|---:|---:|---:|---:|---|
+| `doc_json_val_c1_b4096` | **118,101.3** | 6.22s (**1.04** cores) | 821.42 MB | 3,241,102 ns | Single-conn `FOR UPDATE`; `commitNativeLocked` 38.59% cum (`2.40s/6.22s`), `execDirectCore` 28.46% |
+| `doc_json_gr_val_c1_b4096` | **94,549.3** | 6.36s (**1.06** cores) | 983.93 MB | 2,634,989 ns | `newTxWhereEvaluator` 0 samples (down from 1.71 GB @ `a63f0b39`) |
+| `doc_json_gr_bat_p4_b1024_c1024` | **95,612.8** | 12.59s (**2.10** cores) | 2015.16 MB | 503,153,077 ns | `+22.8%` vs `FOR UPDATE` (`77.9K`); `newTxWhereEvaluator` 0 samples (down from 4.37 GB) |
+| `doc_json_gr_bat_p16_b256_c1024` | **94,439.9** | 15.78s (**2.63** cores) | 3,238.99 MiB (3.16 GiB) | 1,534,903,121 ns | `alloc_space` `-62.0%` vs `a63f0b39` (`8.31 GiB` → `3.16 GiB`) |
+| `doc_json_gr_bat_p32_b256_c1024` | **91,818.8** | 15.41s (**2.57** cores) | 3,184.76 MiB (3.11 GiB) | 1,814,300,172 ns | `alloc_space` `-63.6%` vs `a63f0b39` (`8.55 GiB` → `3.11 GiB`) |
+| `doc_json_gr_bat_p32_b1024_c1024` | **88,745.2** | 15.15s (**2.52** cores) | 2,514.43 MiB (2.46 GiB) | 1,319,836,873 ns | `alloc_space` `-66.8%` vs `a63f0b39` (`7.39 GiB` → `2.46 GiB`); `scanObject` `4.32s → 1.50s` |
+| `doc_tv1_1tx_c64` (`a63f0b39`) | **16,149.7** | 26.91s (**4.48** cores, `448.47%`) | 510.18 MB | 868,728,949 ns | Clears `>= 4.0` active-core gate (`4.48` cores vs `4.08` baseline) |
+
+### 35e. 3-Step Optimization Progression on `host171` (`c9cadd3e` → `#2168` `a63f0b39` → `#2170` `9aa56909`)
+
+| Cell (`-guarded-rebase=true`, durable TCP) | `c9cadd3e` (pre-`#2168`) | `a63f0b39` (`#2168`) | `9aa56909` (`#2168+#2170`) | Total Gain |
+|---|---:|---:|---:|---:|
+| `doc_json_gr_val_c1_b4096` | 34,816.0 | 78,643.2 | **91,340.8** | **+162.4% (`2.62×`)** |
+| `doc_tv1_gr_val_c1_b4096` | 27,443.2 | 52,428.8 | **68,812.8** | **+150.7% (`2.51×`)** |
+| `row_gr_val_c1_b4096` | 43,008.0 | 78,643.2 | **91,750.4** | **+113.3% (`2.13×`)** |
+| `doc_json_gr_bat_p4_b1024_c1024` | 74,709.3 | 84,925.1 | **94,030.9** | **+25.9%** (`+20.8%` vs `FOR UPDATE`) |
+| `row_gr_bat_p4_b1024_c1024` | 69,637.4 | 78,456.0 | **88,925.2** | **+27.7%** (`+18.9%` vs `FOR UPDATE`) |
+| `doc_json_gr_bat_p32_b1024_c1024` | 66,280.3 | 70,341.0 | **83,154.4** | **+25.5%** (`88,745.2` in pprof) |
+
+*Note: `c9cadd3e` diagnostic values above were captured on `host171` immediately before PR `#2168` (`buildWaveRebasePlanLocked` `3.75s / 6.21s = 60.39%` CPU on `doc_json_gr_val_c1_b4096`) and are recorded inline because the diagnostic `/tmp/tbperf_q1` directory was superseded by `results/multicore_breakout_wave/` (`a63f0b39`) and `results/multicore_breakout_wave_v3/` (`9aa56909`).*
+
+### 35f. North-Star Gate Evaluation (`#2038`)
+
+- **Active cores (`>= 4.0` on concurrent durable waves):** **PASS** on `1-tx c=64` (**`4.48` active cores**, `26.91s / 6.00s`); guarded-rebase batched waves jumped from `1.15` cores (`FOR UPDATE`) to **`2.10–2.63` active cores** post-`#2170` (`3.37` cores pre-`#2170` before eliminating `910 MB/s` GC churn).
+- **`SQL VALUES c=1, b=4096` (`>= 160K TPS` vs PG16 `180.7K`):** **Residual gap documented** — `document/json` `117,555.2 TPS` (`FOR UPDATE`, `118,101.3` pprof), `row` `113,459.2 TPS` (`+3.7%` vs `109,363.2` baseline). Single-stream remaining bottlenecks: `commitNativeLocked` (`38.59%` cum CPU), `execDirectCore` (`28.46%` cum CPU), `loadCollectionRowsByIDsParallel.func3.4` (`18.21%` `alloc_space`).
+- **Guarded-rebase `-mode=batcher` multi-core path:** **`94,030.9 TPS`** (`doc_json p4 c=1024`, `95,612.8` pprof — **`+20.8%` faster than `FOR UPDATE`** `77,870.3`), `88,925.2 TPS` (`row p4 c=1024`, **`+18.9%` faster than `FOR UPDATE`** `74,779.0`), `0` `failed`, `0` `40001`, `100%` ledger conservation.
+- **Next allocation targets (beyond `#2038`, `%` of total `alloc_space` at `9aa56909`):** `sql.extractSchemaTupleFromTxDoc` (`13.4%–16.1%` `cum` across all 5 guarded-rebase profiles), `nativeJSONLogicalGroup.LookupPrimaryDoc` (`9.95%–13.86%` flat on `p16/p32`; `4.89%` on `p4_b1024`), and `newRowFieldProjectorWithBounds` (`6.25%–7.94%` `cum` across all 5 guarded-rebase profiles).
+- **Pre-existing bug filed:** [tree-db/treedb#2169](https://github.com/tree-db/treedb/issues/2169) (autocommit `UPDATE ... FROM` lost update); follow-up non-blocking items in `#2141`, `#2151`, `#2152`, `#2163`.
