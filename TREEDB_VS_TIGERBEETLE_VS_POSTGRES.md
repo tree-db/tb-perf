@@ -392,6 +392,34 @@ Measured via alternating uninstrumented A/B runs (`385bdea8` vs merged Wave 36 `
 
 Full Wave 36 Stage 1, Stage 2 reversed-order repeat, exact latencies, `observed_min_balance`, binary SHA-256 digests, and `pprof` breakdowns are archived in Section 43 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Waves 37–42 Combined Qualification (`Q10`–`Q15`, `host111` Alternating A/B, `tree-db/treedb@fd465aea`)
+
+Measured via alternating uninstrumented A/B runs comparing pre-Wave-37 (`87c2a81c`, Wave 36) against merged Wave 37–42 `main` (`fd465aea`, 28 Wave 37–42 PRs plus P0 fix `#2437` and CI fix `#2449`, 30 PRs total; post-merge CI run `53051165855` green) on 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, `load1=2.64`, `26 GiB` available; `ENGINE = document`, explicit `-format json` and `-format template-v1`, durable local TCP loopback, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test; `12s` diagnostic `pprof` runs separated with `-pprof-addr 127.0.0.1:16060 -block-profile-rate 10000 -mutex-profile-fraction 10` and `5s` CPU / `allocs` diff windows). Per owner request, this combined `87c2a81c → fd465aea` alternating gate qualifies `Q10`–`Q15` (`tree-db/tb-perf#56`–`#61`) in a single matched run rather than six separate historical rebuilds.
+
+**Hardware & denominator note:** All values below are from 16-core AMD `host111`. `100M` initial balance (`0.0000%` rejected) and `1M` initial balance (`0.5608%–0.6037%` rejected) denominators are separated. TigerBeetle (`64,170.6 TPS` fresh / `65,282.3 TPS` Round-1 peak on `host111`, `1M`) and PostgreSQL (`131,891.2 TPS` on `host111`, `1M`, `0.5142%` rej) figures referenced in notes are unmatched historical baselines. Unrelated peer PRs `#2415` (`36243780`), `#2419` (`e2c7f2e4`), and `#2426` (`1a491c05`), plus P0 autocommit lost-update fix `#2437` (`965b7ab6`, fixing `#2424`) and CI test repair `#2449` (`651b90d7`), also landed inside the `87c2a81c..fd465aea` span.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`, `10s`) | Format | `init` | W36 Base (`87c2a81c`) | W42 (`fd465aea`) | Delta (`×`) | Rej % (4dp) | W42 `tx` `p50 / p99 / p999` (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` (R1) | `json` | `100M` | 284,672.0 | **379,289.6** | **`+33.24%` (`1.33×`)** | `0.0000%` | 9.59 / 17.46 / 36.01 |
+| `batcher` `p=32, b=256, c=8192` (R1) | `json` | `100M` | 544,846.1 | **682,369.1** | **`+25.24%` (`1.25×`)** | `0.0000%` | 10.67 / 34.44 / 94.14 |
+| `batcher` `p=64, b=256, c=8192` | `json` | `100M` | 530,935.1 | **645,854.6** | **`+21.64%` (`1.22×`)** | `0.0000%` | 11.61 / 32.46 / 77.91 |
+| `batcher` `p=16, b=128, c=4096` | `json` | `100M` | 462,515.2 | **505,779.2** | **`+9.35%` (`1.09×`)** | `0.0000%` | 6.67 / 27.25 / 52.93 |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 294,740.2 | **308,121.1** | **`+4.54%` (`1.05×`)** | `0.0000%` | 23.10 / 83.98 / 418.70 |
+| `batcher` `p=32, b=256, c=8192` (`or=0`) | `json` | `1M` | 152,171.9 | **168,326.3** | **`+10.62%` (`1.11×`)** | `0.5749%` | 45.48 / 98.37 / 109.33 |
+| `batcher` `p=32, b=256, c=8192` (`or=2`) | `json` | `1M` | 186,750.7 | **204,262.0** | **`+9.38%` (`1.09×`)** | `0.5608%` | 37.51 / 111.30 / 532.25 |
+| `batcher` `p=32, b=256, c=8192` (R2) | `json` | `100M` | 413,993.8 | **563,163.1** | **`+36.03%` (`1.36×`)** | `0.0000%` | 12.73 / 55.86 / 100.77 |
+| `values` `c=1, b=4096` (R2) | `json` | `100M` | 247,808.0 | **323,584.0** | **`+30.58%` (`1.31×`)** | `0.0000%` | 11.32 / 19.17 / 63.49 |
+
+*(20/20 cells — 18 alternating A/B + `w42_p32_diag` `539,168.2 TPS` and `w42_c1_diag` `324,608.0 TPS` — passed `balance_verified=true`, `observed_balance_sum == expected_balance_sum`, `failed=0`, `batches_failed=0`, `conflict_40001=0`, `other_errors=0`, and `ambiguous_commits=0`. Against unmatched historical `host111` TigerBeetle baselines, `p=32` R1 (`682.4K TPS`) is **`10.63×`** fresh TB (`64.2K`) / **`10.45×`** R1 peak (`65.3K`), and single-connection `c=1, b=4096` R1 (`379.3K TPS`) is **`5.91×`** fresh TB / **`5.81×`** R1 peak [`2.88×` unmatched `host111` PG16 `131.9K`].)*
+
+- **5s diagnostic `pprof` activation proofs (`w42_p32_diag` `539,168.2 TPS` / `6.47` active cores = `32.36s / 5s`, `w42_c1_diag` `324,608.0 TPS` / `0.83` active cores = `4.17s / 5s`, `-mutex-profile-fraction 10`, vs Q9 Wave 36):**
+  - **`p=32` `alloc_space` 5s delta:** `3,111.44 MB` (Q9) → **`809.37 MB` (`−74.0%`, `3.84×` fewer allocations)**. Top remaining sites (note `pprof` `diff_base` gross positive nodes exceed net delta when allocations shrink/GC between snapshots): `cowBulkInitPayloadEncoder` `255.56 MB`, `cowbtree.Map.allocItems` `237.41 MB`, `allocCowDeltaEntrySlab` `231.62 MB`, `codecWithDictionary` `62.55 MB`, `NewBoundedRetainingLargeEntries` `54 MB`, `buildCOWPrebuiltBulkForPrepare` `53.32 MB`.
+  - **`p=32` `mutex` delay (`-mutex-profile-fraction 10`):** `9.61s` (Q9) → **`2.24s` (`−76.7%`, `4.29×` lower)** (`sync.(*Mutex).Unlock` `1.82s`, `runtime.unlock` `0.27s`, `RWMutex.Unlock` `0.08s` flat / `0.83s` cum). `block` delay: `471.70s` → **`441.50s` (`−6.4%`)**.
+  - **`c=1` `alloc_space` 5s delta:** `1,551.20 MB` (Q9) → **`409.69 MB` (`−73.6%`, `3.79×` fewer allocations)**. Top remaining: `cowBulkInitPayloadEncoder` `66.48 MB`, `allocCowDeltaEntrySlab` `53.98 MB`, `tryExecDirectValuesIntDeltaRebaseUpdate.func10` `26.30 MB`.
+  - **Eliminated targets (`0.00s`, absent in `pprof`):** `parseGenericOp`, `strconv.ParseInt`, `strconv.ParseUint`, `checkDocIntWidthBounds`, and `RowLockInfo` in `c=1`; `evalMultiDMLJoin`, `cowDeltaAdvanceFindSkip4`, `containsFoldASCII`, and `RowLockInfo` in `p=32`.
+
+Full 20-cell table (including W36 latencies and `observed_min_balance`), binary SHA-256 digests, all 30 merged PR SHAs, deferred follow-up issues, and complete `pprof` top tables are archived in Section 44 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
