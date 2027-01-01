@@ -5868,3 +5868,53 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
 - **`resetHookState` `memclrHasPointers` (`p=32`):** `0.39s / 26.90s` (`1.45%`) → **`0.17s / 42.60s` (`0.40%`, `−72.4%`)**; total `runtime.memclrNoHeapPointers` share `6.13% → 4.84%`.
 - **`txnKeyVerTable.grow` 5s `alloc_space` delta (`p=32`):** `242.24 MB` (`proto_p32_diag`) → **`72.42 MB` (`w44_p32_diag`, `−70.1%`)**; overall 5s `alloc_space` delta (`end - start`) `3,404.14 - 1,109.20 = 2,294.94 MB` (reflecting `8.50M` txns in 12s vs `5.69M` in `w43_p32_diag`).
 - **Next Wave 45 targets:** `cowDeltaAdvanceFindSkip8Exact` (`730ms = 14.69%` `c=1`, `1.87s = 4.39%` `p=32`) + `encoding/binary.bigEndian.Uint64` (`400ms = 8.05%` `c=1`, `1.81s = 4.25%` `p=32`), and `cowBulkInitPayloadEncoder` (`423.38 MB` `p=32` `alloc_space`).
+
+---
+
+## 47. Wave 45 — `cowBulkRuns.suffix8`, `cowbtree.searchStringBytesWithSkip`, `keyVer`/`inFlight` Hints, Batch Double-Clear, W44-3 `#2496` Follow-Ups (`tree-db/treedb@6316c779`, Q17 `tb-perf#66`)
+
+- **Span:** `b7af927c` → `6316c779` (5/5 squash-merged PRs; post-merge `main` CI `53216151392` **success**; tracker `tree-db/treedb#2526`; deferred non-blocking `MEDIUM`/`P2`s in `#2536`):
+  - `W45-2` `#2522` / PR `#2530` (`262b8b42`): `internal/cowbtree/map_bytes.go`, `map_bytes_unsafe.go` — eliminated 4-instruction `unsafe.Slice` panic check in `stringPrefix8At`, extended LCP skip from `skipHint`, propagated `skipHint` in `GetEntryBytes` (`SearchStringBytesWithSkip` 15/15 faster `−0.7%..−69.5%`, `BytesLeafCursorGet` 16/16 faster `−1.9%..−34.0%`).
+  - `W45-1` `#2523` / PR `#2531` (`4a52075f`): `internal/memtable/cow_bulk.go`, `cow_delta.go` — contiguous `suffix8 []uint64` index on `cowBulkRuns` (preserving `unsafe.Sizeof(cowBulkRun{}) == 96`), `cowKeyPrefix8AtExact` (`BenchmarkCOWBulkAdvanceGetSuffix8` **−10.1% to −30.1%**, `0 B/op · 0 allocs/op`).
+  - `W45-3` `#2524` / PR `#2534` (`59946ca0`): `collections/txn_mvcc.go`, `w44_txn_mvcc_test.go` — `!isRebase` hint capture, safe `updateExistingHashHintKey` checked fallback when `t.gen` bumps from unrelated deletes, direct `inFlightHint` delete fast-paths (`txnShardKeyOp` remains 64B on 64-bit), `pruneGrowSkipCap` cooldown reusing shard padding, and portable size assertion.
+  - `W45-5` `#2521` / PR `#2533` (`78dcdf42`): `internal/compresspolicy/gen0_pareto.go`, `internal/commitlog/command_frame.go` — closed all 3 W44-3 `#2496` `MEDIUM`s (explicit codec pins, size-aware ZSTD scratch estimator for `GoalAuto <= 8 MiB`, explicit objective limits across flat/BSON-columnar/RawKV).
+  - `W45-4` `#2525` / PR `#2535` (`6316c779`): `collections/native_json_txn.go` — flipped `zeroReused: true → false` in `allocBatchRows` / `allocBatchChanged` after proving 3-index capping + zeroed-put invariants across commit/rollback/panic unwind.
+- **Environment:** 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, started warm at `load1=4.15`, `26 GiB` avail; exclusive lease `clease_93673d3e65f143c2`, released). `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test (`12s` diagnostic `pprof` runs separated with `-block-profile-rate 10000 -mutex-profile-fraction 10`, `5s` CPU / `allocs` windows). Note R2/diag cells saw shared NVMe/thermal drift identically on both `base` (`596.8K`) and `w45` (`594.7K`).
+- **Raw archive (untracked):** `results/wave45_6316c779_host111/`.
+- **Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, `ambiguous_commits=0`.
+
+### 47a. Alternating Uninstrumented A/B (`base 7dbb0fa2` vs `w45 6316c779`, `c=8192`) + `12s` Diag (`host111`)
+
+| Cell (`init` Denominator, Format) | TPS | `Rej %` (4dp) | `tx` `p50 / p99 / p999` (ms) |
+|---|---:|---:|---:|
+| `base_c1_b4096_r1` (`100M`, `json`) | 382,976.0 | `0.0000%` | 9.47 / 17.19 / 32.15 |
+| `w45_c1_b4096_r1` (`100M`, `json`) | 381,337.6 (`−0.43%`) | `0.0000%` | 9.51 / 17.77 / 29.39 |
+| `base_p32_b256_r1` (`100M`, `json`) | 702,044.4 | `0.0000%` | 10.53 / 31.29 / 65.46 |
+| `w45_p32_b256_r1` (`100M`, `json`) | **705,760.3** (`+0.53%`) | `0.0000%` | 10.30 / 33.68 / 80.15 |
+| `base_p64_b256` (`100M`, `json`) | 660,862.9 | `0.0000%` | 11.38 / 35.95 / 85.56 |
+| `w45_p64_b256` (`100M`, `json`) | **670,299.0** (`+1.43%`) | `0.0000%` | 11.40 / 30.84 / 71.56 |
+| `base_p16_b128` (`100M`, `json`) | 521,868.8 | `0.0000%` | 13.51 / 44.02 / 58.19 |
+| `w45_p16_b128` (`100M`, `json`) | 503,731.2 (`−3.48%`) | `0.0000%` | 13.47 / 47.09 / 79.32 |
+| `base_tv1_p32` (`100M`, `tv1`) | 309,328.3 | `0.0000%` | 22.77 / 86.35 / 398.24 |
+| `w45_tv1_p32` (`100M`, `tv1`) | 282,924.1 (`−8.54%`) | `0.0000%` | 23.77 / 64.01 / 425.73 |
+| `base_1m_or0` (`1M`, `json`, `or=0`) | 180,677.5 | `0.5402%` | 43.34 / 98.41 / 131.15 |
+| `w45_1m_or0` (`1M`, `json`, `or=0`) | 154,657.6 (`−14.40%`) | `0.5625%` | 44.12 / 243.76 / 636.83 |
+| `base_1m_or2` (`1M`, `json`, `or=2`) | 154,293.2 | `0.4922%` | 42.25 / 323.43 / 1056.26 |
+| `w45_1m_or2` (`1M`, `json`, `or=2`) | **200,384.7** (`+29.87%`) | `0.5657%` | 38.93 / 106.17 / 129.64 |
+| `base_p32_b256_r2` (`100M`, `json`) | 596,833.5 | `0.0000%` | 12.21 / 43.83 / 54.94 |
+| `w45_p32_b256_r2` (`100M`, `json`) | 594,731.7 (`−0.35%`) | `0.0000%` | 12.38 / 44.51 / 62.22 |
+| `base_c1_b4096_r2` (`100M`, `json`) | 260,096.0 | `0.0000%` | 11.08 / 44.01 / 817.48 |
+| `w45_c1_b4096_r2` (`100M`, `json`) | **325,632.0** (`+25.20%`) | `0.0000%` | 11.32 / 19.29 / 39.78 |
+| `w45_p32_diag` (`100M`, `json`, `12s` pprof) | 540,478.5 | `0.0000%` | 12.63 / 47.53 / 77.16 |
+| `w45_c1_diag` (`100M`, `json`, `12s` pprof) | 324,949.3 | `0.0000%` | 11.41 / 19.26 / 35.07 |
+
+### 47b. Wave 45 `pprof` Proofs (vs Wave 44 `7dbb0fa2`, Exact `end - start` Deltas)
+
+- **`txnInFlightTable.delHash` (`p=32`):** `0.74s (1.74%)` → **`0.00s` (absent)**.
+- **`txnKeyVerTable.getHash` (`p=32`):** `0.53s (1.24%)` → **`0.00s` (absent)**.
+- **`txnKeyVerTable.updateExistingHash` (`p=32`):** `1.20s (2.82%)` → **`0.55s (1.71%, −39.4% share)`**.
+- **`txnKeyVerTable.grow` 5s `alloc_space` (`p=32`):** `72.42 MB` (W44) / `242.24 MB` (proto) → **absent from top 8**.
+- **`allocPooledBatchSlice` `memclrHasPointers` (`p=32`):** `0.23s` → **`0.00s` (absent)**; `clearAndPromotePooledBatchSliceWithPool` `0.55s (1.29%)` → **`0.21s (0.65%, −49.6% share)`**; total `memclrHasPointers` inside `commitNativeLocked` `1.32s (3.10%)` → **`0.68s (2.11%, −31.9% share)`**.
+- **`cowDeltaAdvanceFindSkip8Exact`:** `c=1` `730ms (14.69%)` → **`430ms (9.95%, −32.3% share)`** (`bigEndian.Uint64` `8.05% → 6.02%`); `p=32` `1.87s (4.39%)` → **absent from top 15** (`bigEndian.Uint64` `4.25% → 3.26%`).
+- **`p=32` real 5s `alloc_space` delta (`end - start`):** `2,294.94 MB` (`3,404.14 − 1,109.20`, W44) → **`1,531.58 MB` (`2,695.76 − 1,164.18`, W45, `−33.3%`)** (`cowBulkInitPayloadEncoder` `423.38 → 246.04 MB`, `allocCowDeltaEntrySlab` `284.14 → 186.47 MB`).
+- **Next Wave 46 targets:** `suffix8Skip` for dense sequential big-endian IDs where `sharedPrefix > len(key)-8` (`cowDeltaAdvanceFindSkip8Exact` still `9.95%` `c=1`), `sql.prepareInsertDocsWithConstraintsAndMetaWithSlab` (`380ms = 8.80%` `c=1`), `cowbtree.searchStringBytesWithSkip` (`1.59s = 4.94%` `p=32`), and `cowReadWorkspace.codecWithDictionary` (`112.35 MB` `p=32` `alloc_space`).

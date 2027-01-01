@@ -468,6 +468,27 @@ Measured via alternating uninstrumented A/B runs comparing `v0.1.26` (`112c58b1`
 - **`w44_p32_diag` peak (`12s` under `pprof`):** **`708,340.9 TPS`** (`p50=10.31 ms`, `p99=33.09 ms`, `0.0000%` rej); `p=32` CPU saturation `5.38 → 8.52 / 16` cores (`+58.3%`); `zstd` CPU share `5.24% → 0.047%` (`−99.1%`); `resetHookState` `memclrHasPointers` `1.45% → 0.40%` (`−72.4%`); `txnKeyVerTable.grow` `242.24 MB` (`proto`) → `72.42 MB` (`−70.1%`).
 - Full 20-cell table, isolated `-compression-goal` probe (`auto` `679.6K` vs `write-speed`/MinLZ `689.8K` vs `off`/raw `643.5K`), and deferred non-blocking `MEDIUM`s (`#2496`) are archived in Section 46 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 45 (`host111` Alternating A/B, `tree-db/treedb@6316c779`)
+
+Measured via alternating uninstrumented A/B runs comparing Wave 44 (`7dbb0fa2`) against merged Wave 45 `main` (`6316c779`, 5 merged PRs: `W45-2` `#2530` `262b8b42`, `W45-1` `#2531` `4a52075f`, `W45-3` `#2534` `59946ca0`, `W45-5` `#2533` `78dcdf42`, `W45-4` `#2535` `6316c779`; `main` CI `53216151392` **success**) on 16-core AMD `host111` (started warm at `load1=4.15`, `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test; `12s` diagnostic `pprof` runs separated).
+
+**Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, and `ambiguous_commits=0`.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`, `10s`) | Format | `init` | Base (`7dbb0fa2`) | W45 (`6316c779`) | Delta | Rej % (4dp) | `tx` `p99` Base → W45 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` (R1) | `json` | `100M` | 382,976.0 | 381,337.6 | `−0.43%` | `0.0000%` | 17.19 → 17.77 (`p999` 32.15 → **29.39**) |
+| `batcher` `p=32, b=256, c=8192` (R1) | `json` | `100M` | 702,044.4 | **705,760.3** | `+0.53%` | `0.0000%` | 31.29 → 33.68 |
+| `batcher` `p=64, b=256, c=8192` | `json` | `100M` | 660,862.9 | **670,299.0** | `+1.43%` | `0.0000%` | 35.95 → **30.84** |
+| `batcher` `p=16, b=128, c=8192` | `json` | `100M` | 521,868.8 | 503,731.2 | `−3.48%` | `0.0000%` | 44.02 → 47.09 |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 309,328.3 | 282,924.1 | `−8.54%` | `0.0000%` | 86.35 → **64.01** |
+| `batcher` `p=32, b=256, c=8192` (`or=0`) | `json` | `1M` | 180,677.5 | 154,657.6 | `−14.40%` | `0.5625%` | 98.41 → 243.76 |
+| `batcher` `p=32, b=256, c=8192` (`or=2`) | `json` | `1M` | 154,293.2 | **200,384.7** | **`+29.87%`** | `0.5657%` | 323.43 → **106.17** |
+| `batcher` `p=32, b=256, c=8192` (R2) | `json` | `100M` | 596,833.5 | 594,731.7 | `−0.35%` | `0.0000%` | 43.83 → 44.51 |
+| `values` `c=1, b=4096` (R2) | `json` | `100M` | 260,096.0 | **325,632.0** | **`+25.20%`** | `0.0000%` | 44.01 → **19.29** (`p999` 817.48 → **39.78**) |
+
+- **Verified `pprof` wins (`w45_p32_diag` / `w45_c1_diag` vs Wave 44 `7dbb0fa2`):** `txnInFlightTable.delHash` `0.74s → 0.00s` (absent), `txnKeyVerTable.getHash` `0.53s → 0.00s` (absent), `txnKeyVerTable.updateExistingHash` `2.82% → 1.71%` (`−39.4%` share), `txnKeyVerTable.grow` `72.42 MB` → absent from top 8, `allocPooledBatchSlice` `0.23s → 0.00s` (absent), `clearAndPromotePooledBatchSliceWithPool` `1.29% → 0.65%` (`−49.6%` share), `cowDeltaAdvanceFindSkip8Exact` `14.69% → 9.95%` on `c=1` (`−32.3%` share; absent from top 15 on `p=32`), and real 5s `p=32` `alloc_space` delta (`end - start`) `2,294.94 → 1,531.58 MB` (`−33.3%`).
+- Full 20-cell table, microbenchmarks, thermal-drift caveat (`load1=4.15`, both engines dropped identically on R2), and deferred non-blocking `MEDIUM`/`P2`s (`#2536`) are archived in Section 47 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
