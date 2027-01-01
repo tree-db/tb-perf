@@ -420,6 +420,33 @@ Measured via alternating uninstrumented A/B runs comparing pre-Wave-37 (`87c2a81
 
 Full 20-cell table (including W36 latencies and `observed_min_balance`), binary SHA-256 digests, all 30 merged PR SHAs, deferred follow-up issues, and complete `pprof` top tables are archived in Section 44 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 43 & Waves 37–42 Follow-Ups (`host111` Alternating A/B, `tree-db/treedb@a01ce71e`)
+
+Measured via alternating uninstrumented A/B runs comparing pre-Wave-43 (`6191b5e7`) against merged Wave 43 `main` (`a01ce71e`, 7 merged PRs: `W43-2` `#2456` `eac3bace`, `#2430` `#2459` `5e889cad`, `W43-1` `#2457` `f22f9c99`, `#2436` `#2458` `608c15d4`, `#2443` `#2463` `e1a2b85a`, `#2441` `#2461` `fb573d5c`, and `#2422+#2448` `#2460` `a01ce71e`) on 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, `load1=3.46`, `26 GiB` available; `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test; `12s` diagnostic `pprof` runs separated with `-block-profile-rate 10000 -mutex-profile-fraction 10`, `5s` CPU / `allocs` windows).
+
+**Correctness:** 20/20 cells passed `balance_verified=true`, `observed_balance_sum == expected_balance_sum`, `failed=0`, `batches_failed=0`, `conflict_40001=0`, `other_errors=0`, and `ambiguous_commits=0`.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`, `10s`) | Format | `init` | Base (`6191b5e7`) | W43 (`a01ce71e`) | Delta | Rej % (4dp) | `tx` `p99` Base → W43 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` (R1) | `json` | `100M` | 374,784.0 | **376,012.8** | `+0.33%` | `0.0000%` | 18.82 → **17.17** (`p999` 37.00 → **26.18**) |
+| `batcher` `p=32, b=256, c=8192` (R1) | `json` | `100M` | 688,913.5 | 666,425.7 | `−3.26%` | `0.0000%` | 34.59 → 36.29 |
+| `batcher` `p=64, b=256, c=8192` | `json` | `100M` | 641,084.5 | 632,054.1 | `−1.41%` | `0.0000%` | 33.75 → **33.32** |
+| `batcher` `p=16, b=128, c=4096` | `json` | `100M` | 531,417.6 | 530,432.0 | `−0.19%` | `0.0000%` | 28.66 → **26.69** |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 293,870.3 | 293,390.3 | `−0.16%` | `0.0000%` | 160.65 → **144.10** |
+| `batcher` `p=32, b=256, c=8192` (`or=0`) | `json` | `1M` | 171,024.0 | **171,312.2** | `+0.17%` | `0.5609%` | 99.30 → **97.30** |
+| `batcher` `p=32, b=256, c=8192` (`or=2`) | `json` | `1M` | 221,952.8 | 219,210.6 | `−1.24%` | `0.5502%` | 95.81 → 97.61 (`p999` 147.55 → **127.44**) |
+| `batcher` `p=32, b=256, c=8192` (R2) | `json` | `100M` | 498,852.1 | **521,233.0** | **`+4.49%`** | `0.0000%` | 63.43 → **53.71** (`p999` 966.26 → **109.12**) |
+| `values` `c=1, b=4096` (R2) | `json` | `100M` | 317,030.4 | **323,584.0** | **`+2.07%`** | `0.0000%` | 41.47 → **19.80** |
+
+- **Verified `pprof` wins (`w43_p32_diag` `474,112.2 TPS` vs `w42_p32_diag` `539,168.2 TPS`, exact `end - start` deltas):**
+  - **`sql.tryFastFlatJSONGuardAndSingleIntIncIntoCore` (`W43-1` `#2457`):** **`655,379` `alloc_objects` (`20.06%` of total) → `0` (absent, `−100.0%`)**; total `p=32` `alloc_objects` dropped `3,266,403 →` **`2,027,081` (`−37.9%`, `1.61×` fewer objects)**.
+  - **Real 5s `alloc_space` delta (`end - start`, correcting `pprof -diff_base`'s start-total display):** `1,459.40 MB` (`2,268.77 - 809.37`) → **`1,226.78 MB` (`1,953.32 - 726.54`, `−15.9%`)**.
+  - **Live heap (`inuse_space` at `t=10s`):** `1,183.32 MB` → **`959.33 MB` (`−18.9%`)** — `cowBulkInitPayloadEncoder` `349.32 → 283.00 MB` (`−19.0%`), `cowbtree.Map.allocItems` `180.33 → 123.73 MB` (`−31.4%`), `allocCowDeltaEntrySlab` `184.10 → 107.69 MB` (`−41.5%`).
+  - **Tail latency:** `p99` improved on **7/9 cells** (up to `−52.3%` on `c=1 R2`, `−15.3%` / `p999 −88.7%` on `p=32 R2`, `−29.2%` `p999` on `c=1 R1`), while raw steady-state TPS moved within the NVMe run-to-run variance band (`−3.26%` to `+4.49%`).
+  - **Next concrete Wave 44 targets:** `sql/update_from_direct_values.go:839-841` (`pIDs`/`pDocs`/`pIdxs` worker slice allocations = `66.76 MB` in `c=1` `alloc_space`), and `cow_bulk.go:649` Fast path 1b (still combined on `<= 32 KiB` batches due to `retainedalloc.AllocationCharge`'s `+16` power-of-2 rounding boundary).
+
+Full 20-cell table, binary SHA-256 digests, merged PR map, deferred non-blocking follow-ups (`#2462`, `#2464`, `#2465`, `#2466`), and `pprof` breakdowns are archived in Section 45 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*

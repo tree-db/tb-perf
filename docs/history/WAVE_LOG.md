@@ -5763,3 +5763,56 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
 - **`p=32` `block` (cumulative 12s):** **`441.50s` total** (vs Q9 `471.70s`, `−6.4%`): `runtime.selectgo` `236.51s` (`53.57%`), `sync.(*Cond).Wait` `126.14s` (`28.57%`), `runtime.chanrecv1` `66.45s` (`15.05%`), `runtime.chanrecv2` `9.12s` (`2.07%`).
 - **`c=1` `alloc_space` 5s delta:** **`409.69 MB` total** (vs Q9 Wave 36 `1,551.20 MB`, **`−73.6%` / `3.79×` fewer allocations**). Top nodes: `cowBulkInitPayloadEncoder` `66.48 MB` (`16.23%`), `allocCowDeltaEntrySlab` `53.98 MB` (`13.17%`), `tryExecDirectValuesIntDeltaRebaseUpdate.func10` `26.30 MB` (`6.42%`), `commitNativeLocked.func9.2` `15.16 MB` (`3.70%`), `growDependencies` `15.04 MB` (`3.67%`), `cowbtree.(*Map).allocItems` `13.03 MB` (`3.18%`), `finishInFlight` `11.24 MB` flat / `12.28 MB` cum, `commitNativeLocked` `6.82 MB` flat / `128.53 MB` cum, `stringslite.Clone` `5.81 MB`, `applySortedNonDeleteCOWMutations` `4.98 MB` flat / `6.48 MB` cum.
 - **`c=1` `cpu` (5s, `4.17s` = `83.40%`):** `cowDeltaAdvanceFindSkip8Exact` `280ms` flat / `540ms` cum (`6.71%` / `12.95%`), `bigEndian.Uint64` `260ms` (`6.24%`), `prepareInsertDocsWithConstraintsAndMetaWithSlab` `230ms` flat / `340ms` cum (`5.52%`), `evalSimpleValuesScalar` `210ms` (`5.04%`), `minlz.encodeBlockSIMDAsm` `170ms` (`4.08%`), `(*Lexer).Next` `110ms` flat / `120ms` cum (`2.64%`), `memclrNoHeapPointers` `100ms`, `memmove` `90ms`, `trackPointDependenciesBatchInto` `80ms` flat / `120ms` cum, `tryExecDirectValuesIntDeltaRebaseUpdate` `80ms` flat / `560ms` cum (`1.92%` / `13.43%`). Additional checks: `cowBulkRuns.advanceGet` `70ms` flat / `630ms` cum (`15.11%`), `parseValuesExpr` `30ms` flat / `130ms` cum (`3.12%`); `parseGenericOp`, `strconv.ParseInt`, `strconv.ParseUint`, `checkDocIntWidthBounds`, and `RowLockInfo` all **`0.00s` (absent)**!
+
+## 45. Wave 43 & Important Follow-Ups (`tree-db/treedb@a01ce71e`) — `−100%` `tryFastFlatJSON` Allocs, `−37.9%` `alloc_objects`, `−18.9%` Live Heap, 20/20 Zero-Defect
+
+- **Date:** 2026-12-31
+- **Merged `tree-db/treedb` PRs (`6191b5e7` → `a01ce71e`, 7/7 squash-merged):**
+  - `W43-2` (PR `#2456` → `eac3bace`): prefer separate `valArena`/`keyArena` in `cowBulkInitPayloadEncoder` when both fit within budget (`cow_bulk.go`).
+  - `#2430` (PR `#2459` → `5e889cad`): defer `partPlans` ~2 KiB heap escape in `collections/native_json_insert.go` until wave eligibility passes.
+  - `W43-1` (PR `#2457` → `f22f9c99`): reuse `s.commitPatchSlab` in `(*sqlRCRebaseBatchState).applyCommitRebase` (`81.65 ns/op · 0 B/op · 0 allocs/op` microbench). Non-blocking `MEDIUM` deferred to `#2462`.
+  - `#2436` (PR `#2458` → `608c15d4`): exact `compiledUpdateOp` budgeting, width-before-alias check, pre-scan exclusive lock check, immediate raw-doc release, and strong-pooled `rawDocChunks`. Worker-token leak & slab-cap accounting caught in R1 review and fixed in `3df557db`. Non-blocking `MEDIUM`s deferred to `#2464`.
+  - `#2443` (PR `#2463` → `e1a2b85a`): atomic `committedWaveRebasedCount`, non-reentrant `VisitSortedBatchAndTrackReads` callback doc, early-error dep truncation, and COW budget charge for actual pooled WAL buffer capacity. Non-blocking `MEDIUM`s deferred to `#2465`.
+  - `#2441` (PR `#2461` → `fb573d5c`): P0 autocommit `UPDATE ... FROM` follow-ups — volatile `FROM` cache across RC lock refresh, `Connector.UpdateStats`, `RETURNING` lock sync, `withTableLockHeld` advisory-lock guard, recursive persisted SQL view expansion w/ volatility propagation, `walkSelectTableRefs` reuse, and retained-columnar fallback.
+  - `#2422+#2448` (PR `#2460` → `a01ce71e`): `txn_mvcc` follow-ups — panic-safe deferred `ntx.mu.Unlock()` on resumed fast-path visitor, sweep cutoff preserved across advancing `minSeq`, probe budget enforced before cluster delete, `O(N)` wrapper grouping, `colSaturated` caching on both in-flight tables, `>256 KiB` local scratch reuse (`9.4×` fewer allocs on 12×300 KiB), and deterministic `k-005`/`k-017` test fixture. Non-blocking `MEDIUM`s deferred to `#2466`.
+- **Harness:** `pgwire-pipeline-bench@26b357d` on exclusive 16-core AMD `host111` (Go 1.26.0, Linux amd64, 29 GiB RAM, NVMe, `load1=3.46`, `26 GiB` available, `ENGINE=document`, durable TCP, `100,000` accounts, Zipf `1.0`, `-check-balances=true`, `-guarded-rebase=true`, `-batch-linger 100us`, `2s` warmup + `10s` A/B test; `12s` diagnostic `pprof` runs separated with `-block-profile-rate 10000 -mutex-profile-fraction 10`, `5s` CPU / `allocs` windows).
+- **Binary SHA-256 digests (`host111`):**
+  - `pgwire-pipeline-bench` (`26b357d`): `06771543fc5e82c1c50e33d16ae6e4b85bcc3fb79ea6892eb7c6ed00805b57da`
+  - `treedb-pgwire-base` (`6191b5e7`): `b704aec921d920de6fd51a3de996d296403fe134139e2563c52d69eb7d1e04ba`
+  - `treedb-pgwire-w43` (`a01ce71e`): `4b097b1dcf5b0a73e9fa17d8c565ce7503aa24115c6524110b1144aa14c56810`
+- **Local archived artifacts (untracked, 72 files):** `results/wave43_a01ce71e_host111/`.
+- **Correctness:** 20/20 cells passed `balance_verified=true`, `observed_balance_sum == expected_balance_sum`, `failed=0`, `batches_failed=0`, `conflict_40001=0`, `other_errors=0`, and `ambiguous_commits=0`.
+
+### 45a. Alternating Uninstrumented A/B (`base 6191b5e7` vs `w43 a01ce71e`) + `12s` Diag (`host111`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | Comp / Rej (`Rej %`, 4dp) | `tx` `p50 / p99 / p999` (ms) | `min_bal` |
+|---|---:|---:|---:|---:|---:|
+| `base_c1_b4096_r1` (`100M`, `json`) | 374,784.0 | 4,096.00 | 3,747,840 / 0 (`0.00%`, `0.0000%`) | 9.65 / 18.82 / 37.00 | 85,638,398 |
+| `w43_c1_b4096_r1` (`100M`, `json`) | **376,012.8** (`+0.33%`) | 4,096.00 | 3,760,128 / 0 (`0.00%`, `0.0000%`) | 9.68 / 17.17 / 26.18 | 85,505,325 |
+| `base_p32_b256_r1` (`100M`, `json`) | 688,913.5 | 243.98 | 6,889,135 / 0 (`0.00%`, `0.0000%`) | 10.63 / 34.59 / 99.58 | 74,364,552 |
+| `w43_p32_b256_r1` (`100M`, `json`) | 666,425.7 (`−3.26%`) | 244.39 | 6,664,257 / 0 (`0.00%`, `0.0000%`) | 10.88 / 36.29 / 114.93 | 74,121,382 |
+| `base_p64_b256` (`100M`, `json`) | 641,084.5 | 200.92 | 6,410,845 / 0 (`0.00%`, `0.0000%`) | 11.82 / 33.75 / 73.62 | 74,620,267 |
+| `w43_p64_b256` (`100M`, `json`) | 632,054.1 (`−1.41%`) | 201.07 | 6,320,541 / 0 (`0.00%`, `0.0000%`) | 11.81 / 33.32 / 94.82 | 76,012,022 |
+| `base_p16_b128` (`100M`, `json`) | 531,417.6 | 128.00 | 5,314,176 / 0 (`0.00%`, `0.0000%`) | 6.51 / 28.66 / 41.53 | 79,073,030 |
+| `w43_p16_b128` (`100M`, `json`) | 530,432.0 (`−0.19%`) | 128.00 | 5,304,320 / 0 (`0.00%`, `0.0000%`) | 6.60 / 26.69 / 38.09 | 79,915,458 |
+| `base_tv1_p32` (`100M`, `tv1`) | 293,870.3 | 246.97 | 2,938,703 / 0 (`0.00%`, `0.0000%`) | 21.83 / 160.65 / 683.06 | 87,785,433 |
+| `w43_tv1_p32` (`100M`, `tv1`) | 293,390.3 (`−0.16%`) | 247.34 | 2,933,903 / 0 (`0.00%`, `0.0000%`) | 22.03 / 144.10 / 708.08 | 88,883,347 |
+| `base_1m_or0` (`1M`, `json`, `or=0`) | 171,024.0 | 252.58 | 1,700,127 / 10,113 (`0.59%`, `0.5913%`) | 45.54 / 99.30 / 118.59 | 1,159 |
+| `w43_1m_or0` (`1M`, `json`, `or=0`) | **171,312.2** (`+0.17%`) | 252.15 | 1,703,513 / 9,609 (`0.56%`, `0.5609%`) | 44.59 / 97.30 / 114.83 | 3,649 |
+| `base_1m_or2` (`1M`, `json`, `or=2`) | 221,952.8 | 248.69 | 2,207,804 / 11,724 (`0.53%`, `0.5282%`) | 34.14 / 95.81 / 147.55 | 1,769 |
+| `w43_1m_or2` (`1M`, `json`, `or=2`) | 219,210.6 (`−1.24%`) | 249.24 | 2,180,046 / 12,060 (`0.55%`, `0.5502%`) | 34.32 / 97.61 / 127.44 | 2,438 |
+| `base_p32_b256_r2` (`100M`, `json`) | 498,852.1 | 246.04 | 4,988,521 / 0 (`0.00%`, `0.0000%`) | 12.85 / 63.43 / 966.26 | 81,478,745 |
+| `w43_p32_b256_r2` (`100M`, `json`) | **521,233.0** (`+4.49%`) | 246.49 | 5,212,330 / 0 (`0.00%`, `0.0000%`) | 13.01 / 53.71 / 109.12 | 80,674,553 |
+| `base_c1_b4096_r2` (`100M`, `json`) | 317,030.4 | 4,096.00 | 3,170,304 / 0 (`0.00%`, `0.0000%`) | 11.14 / 41.47 / 62.67 | 88,629,525 |
+| `w43_c1_b4096_r2` (`100M`, `json`) | **323,584.0** (`+2.07%`) | 4,096.00 | 3,235,840 / 0 (`0.00%`, `0.0000%`) | 11.33 / 19.80 / 61.60 | 87,368,765 |
+| `w43_p32_diag` (`100M`, `json`, `12s` pprof) | 474,112.2 | 246.60 | 5,689,347 / 0 (`0.00%`, `0.0000%`) | 13.06 / 62.72 / 541.18 | 77,055,067 |
+| `w43_c1_diag` (`100M`, `json`, `12s` pprof) | 309,930.7 | 4,096.00 | 3,719,168 / 0 (`0.00%`, `0.0000%`) | 11.20 / 41.82 / 83.39 | 85,642,045 |
+
+### 45b. Wave 43 `pprof` Proofs (Exact `end - start` Deltas vs Wave 42)
+
+- **Methodology note:** `go tool pprof -diff_base` prints `allocs_start`'s total as the denominator (so Section 44b's `809.37 MB` was `w42_p32_diag`'s `allocs_start` total; the true 5s `alloc_space` delta `end - start` in W42 was `2,268.77 - 809.37 = 1,459.40 MB`, still `−53.1%` vs Q9 Wave 36's `3,111.44 MB`).
+- **`p=32` `alloc_objects` (`allocs_end`):** `3,266,403` (W42) → **`2,027,081` (`−37.9%`, `1.61×` fewer objects)**. Target `sql.tryFastFlatJSONGuardAndSingleIntIncIntoCore` dropped **`655,379 → 0` (absent)**.
+- **`p=32` real 5s `alloc_space` delta (`end - start`):** `1,459.40 MB` (W42) → **`1,226.78 MB` (`1,953.32 - 726.54`, `−15.9%`)**.
+- **`p=32` `inuse_space` (`allocs_end`):** `1,183.32 MB` (W42) → **`959.33 MB` (`−18.9%`)**: `cowBulkInitPayloadEncoder` `349.32 → 283.00 MB` (`−19.0%`; line `649` Fast path 1b `153.39 MB`, line `707` Fast path 2 `128.36 MB`), `cowbtree.Map.allocItems` `180.33 → 123.73 MB` (`−31.4%`), `allocCowDeltaEntrySlab` `184.10 → 107.69 MB` (`−41.5%`).
+- **`p=32` `mutex` (`-mutex-profile-fraction 10`):** `2.24s` (W42) → `2.65s`.
+- **`c=1` (`allocs_end`):** `alloc_space` `662.66 → 1,031.19 MB` (window shifted earlier/further; `allocs_start` `409.69 → 663.54 MB`, 5s delta `252.97 → 367.65 MB`). New top `c=1` transient target: `sql/update_from_direct_values.go:839-841` (`pIDs`/`pDocs`/`pIdxs` worker slices = `66.76 MB` `alloc_space`, `0` `inuse_space`).
