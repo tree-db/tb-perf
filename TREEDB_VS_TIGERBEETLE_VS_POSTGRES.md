@@ -447,6 +447,27 @@ Measured via alternating uninstrumented A/B runs comparing pre-Wave-43 (`6191b5e
 
 Full 20-cell table, binary SHA-256 digests, merged PR map, deferred non-blocking follow-ups (`#2462`, `#2464`, `#2465`, `#2466`), and `pprof` breakdowns are archived in Section 45 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 44 (`host111` Alternating A/B, `tree-db/treedb@7dbb0fa2`)
+
+Measured via alternating uninstrumented A/B runs comparing `v0.1.26` (`112c58b1`) against merged Wave 44 `main` (`7dbb0fa2`, 4 merged PRs: `W44-2` `#2492` `d5e6ebc8`, `W44-4` `#2493` `5187891e`, `W44-1` `#2495` `7009632a`, `W44-3` `#2494` `7dbb0fa2`; `main` CI `53200063534` **success**) on 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test; `12s` diagnostic `pprof` runs separated).
+
+**Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, and `ambiguous_commits=0`.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`, `10s`) | Format | `init` | Base (`112c58b1`) | W44 (`7dbb0fa2`) | Delta | Rej % (4dp) | `tx` `p99` Base → W44 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` (R1) | `json` | `100M` | 374,784.0 | **381,747.2** | `+1.86%` | `0.0000%` | 18.10 → **16.81** |
+| `batcher` `p=32, b=256, c=8192` (R1) | `json` | `100M` | 664,685.0 | **698,299.6** | **`+5.06%`** | `0.0000%` | 39.45 → **35.03** |
+| `batcher` `p=64, b=256, c=8192` | `json` | `100M` | 641,906.1 | **674,247.1** | **`+5.04%`** | `0.0000%` | 33.62 → **32.57** |
+| `batcher` `p=16, b=128, c=8192` | `json` | `100M` | 521,804.8 | 520,166.4 | `−0.31%` | `0.0000%` | 41.60 → 44.77 |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 305,591.7 | **308,198.6** | `+0.85%` | `0.0000%` | 122.88 → **114.71** |
+| `batcher` `p=32, b=256, c=8192` (`or=0`) | `json` | `1M` | 173,517.1 | **176,344.7** | `+1.63%` | `0.6080%` | 102.24 → **96.86** |
+| `batcher` `p=32, b=256, c=8192` (`or=2`) | `json` | `1M` | 224,553.9 | **250,811.8** | **`+11.69%`** | `0.5899%` | 92.42 → **86.91** |
+| `batcher` `p=32, b=256, c=8192` (R2) | `json` | `100M` | 679,257.2 | **703,504.9** | **`+3.57%`** | `0.0000%` | 34.22 → 34.79 (`p999` 97.33 → **77.04**) |
+| `values` `c=1, b=4096` (R2) | `json` | `100M` | 378,060.8 | **381,747.2** | `+0.98%` | `0.0000%` | 17.01 → 17.56 (`p999` 27.94 → **24.04**) |
+
+- **`w44_p32_diag` peak (`12s` under `pprof`):** **`708,340.9 TPS`** (`p50=10.31 ms`, `p99=33.09 ms`, `0.0000%` rej); `p=32` CPU saturation `5.38 → 8.52 / 16` cores (`+58.3%`); `zstd` CPU share `5.24% → 0.047%` (`−99.1%`); `resetHookState` `memclrHasPointers` `1.45% → 0.40%` (`−72.4%`); `txnKeyVerTable.grow` `242.24 MB` (`proto`) → `72.42 MB` (`−70.1%`).
+- Full 20-cell table, isolated `-compression-goal` probe (`auto` `679.6K` vs `write-speed`/MinLZ `689.8K` vs `off`/raw `643.5K`), and deferred non-blocking `MEDIUM`s (`#2496`) are archived in Section 46 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*

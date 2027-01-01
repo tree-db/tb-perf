@@ -5816,3 +5816,55 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
 - **`p=32` `inuse_space` (`allocs_end`):** `1,183.32 MB` (W42) → **`959.33 MB` (`−18.9%`)**: `cowBulkInitPayloadEncoder` `349.32 → 283.00 MB` (`−19.0%`; line `649` Fast path 1b `153.39 MB`, line `707` Fast path 2 `128.36 MB`), `cowbtree.Map.allocItems` `180.33 → 123.73 MB` (`−31.4%`), `allocCowDeltaEntrySlab` `184.10 → 107.69 MB` (`−41.5%`).
 - **`p=32` `mutex` (`-mutex-profile-fraction 10`):** `2.24s` (W42) → `2.65s`.
 - **`c=1` (`allocs_end`):** `alloc_space` `662.66 → 1,031.19 MB` (window shifted earlier/further; `allocs_start` `409.69 → 663.54 MB`, 5s delta `252.97 → 367.65 MB`). New top `c=1` transient target: `sql/update_from_direct_values.go:839-841` (`pIDs`/`pDocs`/`pIdxs` worker slices = `66.76 MB` `alloc_space`, `0` `inuse_space`).
+
+---
+
+## 46. Wave 44 — `commitNativeLocked` Memclr, `txnKeyVerTable` Slot-Hint & Grow Churn, L0 Delta Skip, Gen0 WAL MinLZ, Worker Slice Pool (`tree-db/treedb@7dbb0fa2`, Q16 `tb-perf#64`)
+
+- **Span:** `112c58b1` (`v0.1.26`) → `7dbb0fa2` (4/4 squash-merged PRs; post-merge `main` CI `53200063534` **success**; tracker `tree-db/treedb#2491`; deferred non-blocking `MEDIUM`s in `#2496`):
+  - `W44-2` `#2488` / PR `#2492` (`d5e6ebc8`): `internal/memtable/cow_sorted_batch.go` — precompute `l0Skip` + `[minKey, maxKey]` / `l0Entered` bounds guard (including `l0Pos == 0` truncated-key revalidation).
+  - `W44-4` `#2489` / PR `#2493` (`5187891e`): `sql/update_from_direct_values.go` — `directValuesWorkerScratchPool` (`cap <= 4096`, panic-safe `defer` return, live-prefix-only clear on pointer slices).
+  - `W44-1` `#2490` / PR `#2495` (`7009632a`): `collections/txn_mvcc.go` — trim redundant `pendingLiveItems[:cap]` and zero-pointer `hookWaveWasFast`/`hookWaveFastFlags` clears in `resetHookState()`, generation-stamped `txnKeyVerTable` slot-hint (`gen`, `getHashHint`, `updateExistingHashHint`), and prune-before-`grow()` fix for `s.pruneAt` doubling past the 60% load grow threshold.
+  - `W44-3` `#2487` / PR `#2494` (`7dbb0fa2`): `internal/compresspolicy/gen0_pareto.go` + `internal/commitlog/command_frame.go` — route `GoalAuto` `TierGen0CommandWAL <= 8 MiB` to `CommandWALModeMinLZ` (keeping `GoalBalanced`, `GoalStorageDense`, and `> 8 MiB` on ZSTD competition; isolated `commandWALAutoCodecCache`).
+- **Environment:** 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, `load1=2.69`, `26 GiB` avail; exclusive lease `clease_e9de50ee97ffca5c`, released). `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test (`12s` diagnostic `pprof` runs separated with `-block-profile-rate 10000 -mutex-profile-fraction 10`, `5s` CPU / `allocs` windows).
+- **Raw archive (untracked):** `results/wave44_7dbb0fa2_host111/` (prototype `results/proto_w44_host111/`).
+- **Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, `ambiguous_commits=0`.
+
+### 46a. Alternating Uninstrumented A/B (`base 112c58b1` vs `w44 7dbb0fa2`, `c=8192`) + `12s` Diag (`host111`)
+
+| Cell (`init` Denominator, Format) | TPS | `Rej %` (4dp) | `tx` `p50 / p99 / p999` (ms) |
+|---|---:|---:|---:|
+| `base_c1_b4096_r1` (`100M`, `json`) | 374,784.0 | `0.0000%` | 9.66 / 18.10 / 38.35 |
+| `w44_c1_b4096_r1` (`100M`, `json`) | **381,747.2** (`+1.86%`) | `0.0000%` | 9.51 / 16.81 / 45.81 |
+| `base_p32_b256_r1` (`100M`, `json`) | 664,685.0 | `0.0000%` | 10.93 / 39.45 / 82.79 |
+| `w44_p32_b256_r1` (`100M`, `json`) | **698,299.6** (`+5.06%`) | `0.0000%` | 10.58 / 35.03 / 71.33 |
+| `base_p64_b256` (`100M`, `json`) | 641,906.1 | `0.0000%` | 11.86 / 33.62 / 72.40 |
+| `w44_p64_b256` (`100M`, `json`) | **674,247.1** (`+5.04%`) | `0.0000%` | 11.29 / 32.57 / 56.10 |
+| `base_p16_b128` (`100M`, `json`) | 521,804.8 | `0.0000%` | 13.45 / 41.60 / 57.07 |
+| `w44_p16_b128` (`100M`, `json`) | 520,166.4 (`−0.31%`) | `0.0000%` | 13.45 / 44.77 / 54.14 |
+| `base_tv1_p32` (`100M`, `tv1`) | 305,591.7 | `0.0000%` | 21.83 / 122.88 / 592.90 |
+| `w44_tv1_p32` (`100M`, `tv1`) | **308,198.6** (`+0.85%`) | `0.0000%` | 20.88 / 114.71 / 712.71 |
+| `base_1m_or0` (`1M`, `json`, `or=0`) | 173,517.1 | `0.5591%` | 43.77 / 102.24 / 134.61 |
+| `w44_1m_or0` (`1M`, `json`, `or=0`) | **176,344.7** (`+1.63%`) | `0.6080%` | 43.87 / 96.86 / 138.21 |
+| `base_1m_or2` (`1M`, `json`, `or=2`) | 224,553.9 | `0.6306%` | 33.92 / 92.42 / 121.35 |
+| `w44_1m_or2` (`1M`, `json`, `or=2`) | **250,811.8** (`+11.69%`) | `0.5899%` | 28.82 / 86.91 / 129.94 |
+| `base_p32_b256_r2` (`100M`, `json`) | 679,257.2 | `0.0000%` | 10.74 / 34.22 / 97.33 |
+| `w44_p32_b256_r2` (`100M`, `json`) | **703,504.9** (`+3.57%`) | `0.0000%` | 10.41 / 34.79 / 77.04 |
+| `base_c1_b4096_r2` (`100M`, `json`) | 378,060.8 | `0.0000%` | 9.64 / 17.01 / 27.94 |
+| `w44_c1_b4096_r2` (`100M`, `json`) | **381,747.2** (`+0.98%`) | `0.0000%` | 9.54 / 17.56 / 24.04 |
+| `w44_p32_diag` (`100M`, `json`, `12s` pprof) | **708,340.9** | `0.0000%` | 10.31 / 33.09 / 90.07 |
+| `w44_c1_diag` (`100M`, `json`, `12s` pprof) | 377,856.0 | `0.0000%` | 9.60 / 17.45 / 28.47 |
+
+### 46b. Prototype Isolated WAL Compression Probe (`host111`, `proto`, `p=32 b=256 c=8192`)
+
+- `-compression-goal auto` (MinLZ vs ZSTD): `679,587.8 TPS`, `tx_p99=36.24 ms`
+- `-compression-goal write-speed` (MinLZ only): **`689,785.8 TPS` (`+1.50%`)**, `tx_p99=34.79 ms`
+- `-compression-goal off` (raw, uncompressed): `643,511.9 TPS` (`−5.31%`), `tx_p99=46.45 ms`
+
+### 46c. Wave 44 `pprof` Proofs (vs Wave 43 `a01ce71e`, Exact `end - start` Deltas)
+
+- **`p=32` CPU saturation:** `5.38 / 16` (`33.6%`) → **`8.52 / 16` cores (`53.2%`, `+58.3%`)**; `c=1`: `0.79 → 0.99 / 16` cores (`+25.2%`).
+- **`zstd` CPU share (`p=32`):** `1.41s / 26.90s` (`5.24%`) → **`0.02s / 42.60s` (`0.047%`, `−99.1%`)**.
+- **`resetHookState` `memclrHasPointers` (`p=32`):** `0.39s / 26.90s` (`1.45%`) → **`0.17s / 42.60s` (`0.40%`, `−72.4%`)**; total `runtime.memclrNoHeapPointers` share `6.13% → 4.84%`.
+- **`txnKeyVerTable.grow` 5s `alloc_space` delta (`p=32`):** `242.24 MB` (`proto_p32_diag`) → **`72.42 MB` (`w44_p32_diag`, `−70.1%`)**; overall 5s `alloc_space` delta (`end - start`) `3,404.14 - 1,109.20 = 2,294.94 MB` (reflecting `8.50M` txns in 12s vs `5.69M` in `w43_p32_diag`).
+- **Next Wave 45 targets:** `cowDeltaAdvanceFindSkip8Exact` (`730ms = 14.69%` `c=1`, `1.87s = 4.39%` `p=32`) + `encoding/binary.bigEndian.Uint64` (`400ms = 8.05%` `c=1`, `1.81s = 4.25%` `p=32`), and `cowBulkInitPayloadEncoder` (`423.38 MB` `p=32` `alloc_space`).
