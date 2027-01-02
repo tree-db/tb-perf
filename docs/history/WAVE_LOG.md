@@ -5918,3 +5918,57 @@ Measured on exclusive 16-core AMD `host111` (29 GiB RAM, NVMe, Linux amd64; dura
 - **`cowDeltaAdvanceFindSkip8Exact`:** `c=1` `730ms (14.69%)` → **`430ms (9.95%, −32.3% share)`** (`bigEndian.Uint64` `8.05% → 6.02%`); `p=32` `1.87s (4.39%)` → **absent from top 15** (`bigEndian.Uint64` `4.25% → 3.26%`).
 - **`p=32` real 5s `alloc_space` delta (`end - start`):** `2,294.94 MB` (`3,404.14 − 1,109.20`, W44) → **`1,531.58 MB` (`2,695.76 − 1,164.18`, W45, `−33.3%`)** (`cowBulkInitPayloadEncoder` `423.38 → 246.04 MB`, `allocCowDeltaEntrySlab` `284.14 → 186.47 MB`).
 - **Next Wave 46 targets:** `suffix8Skip` for dense sequential big-endian IDs where `sharedPrefix > len(key)-8` (`cowDeltaAdvanceFindSkip8Exact` still `9.95%` `c=1`), `sql.prepareInsertDocsWithConstraintsAndMetaWithSlab` (`380ms = 8.80%` `c=1`), `cowbtree.searchStringBytesWithSkip` (`1.59s = 4.94%` `p=32`), and `cowReadWorkspace.codecWithDictionary` (`112.35 MB` `p=32` `alloc_space`).
+
+---
+
+## 48. Wave 46 — `suffix8Skip`, `bytesLeafFrame.skipHint`, `cowCodecBufPools`, Flat JSON Insert Fast Path, Cumulative `pruneGrowSkipCap` (`tree-db/treedb@4f0adf5b`, Q18 `tb-perf#68`)
+
+- **Span:** `0175b3e7` → `4f0adf5b` (5/5 squash-merged PRs; post-merge `main` CI `53225410659` **success**; tracker `tree-db/treedb#2551`; deferred non-blocking `MEDIUM`/`P2`s in `#2556`). Note 3 unrelated query-spill commits (`#2518` `d67de8aa`, `#2520` `9ed33b81`, `#2475` `0175b3e7`) sit between Wave 45 `6316c779` and `6cd0d3a5`.
+  - `W46-3` `#2546` / PR `#2553` (`6cd0d3a5`): `engine/caching/cow_read_workspace.go` — bounded power-of-2 `cowCodecBufPools` (`1 KiB..1 MiB`) + `cowCodecCompatible` `ZSTD ↔ ZSTDByteSplit4` reuse when `DictID==0` (`LZ4_64KiB_Parallel32` `−73.2% ns / −99.2% B/op`, `Snappy_64KiB` `−83.7% ns / −99.3% B/op`, `ShapeSwitch` `−99.7% ns / −100.0% B/op`).
+  - `W46-4` `#2548` / PR `#2554` (`52421878`): `sql/doc_constraints.go` — flat JSON fast path + `appendRowSchemaJSONStringBytes` + `appendOrderedUint64HexID` + separator-inclusive `prefixBuf` + inline dup scan `<=16` cols (`IntParams_256_Pooled` `4.71×`, `MixedString_4096_Pooled` `3.21×` `8,202 → 2` allocs `−96.0% B/op`, `IntOnly_4096_Pooled` `2.61×`).
+  - `W46-2` `#2549` / PR `#2552` (`7ae1a7b5`): `internal/cowbtree/` — zero-growth `skipHint uint8` in `bytesLeafFrame`, inlined `commonPrefix8(a, b, skip)`, closure-free `searchStringBytesFromWithSkip` (`8/8 SortedCrossLeaf` faster `−0.4%..−12.2%`).
+  - `W46-1` `#2550` / PR `#2555` (`a0bcda78`): `internal/memtable/cow_bulk.go` — `suffix8Skip` for dense sequential big-endian IDs where `sharedPrefix > len(key)-8` (`BenchmarkCOWBulkAdvanceGetSuffix8Dense` `−13.2%..−31.6%`, `0 B/op · 0 allocs/op`), guarded `treedb_safe` test assertion, and monotonic `cowBulkSuffix8PlannedSliceCharge` covering the sole `retainedalloc.AllocationCharge` cliff (`[32753, 32767]` vs `32768`) with `TestCOWBulkSuffix8NonMonotonicAllocationBoundary4096To4095`.
+  - `W46-5` `#2547` / PR `#2557` (`4f0adf5b`): `collections/txn_mvcc.go` — cumulative `pruneGrowFreed` rearming across prune-before-grow/full/incremental pruning (cleared on reset/hard-evict/grow) + rollback overflow pool-clear verification in `w45_native_batch_clear_test.go`.
+- **Environment:** 16-core AMD `host111` (Linux amd64, 29 GiB RAM, NVMe, started warm at `load1=4.16`, `26 GiB` avail; exclusive lease `clease_2b4d47ad38682dc2`, released). Go toolchain `go1.26.0 linux/amd64` (`GOROOT=/home/mikers/go-sdk`). `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test (`12s` diagnostic `pprof` runs separated with `-block-profile-rate 10000 -mutex-profile-fraction 10`, `5s` CPU / `allocs` windows). Client: `pgwire-pipeline-bench` from `d3f0c87e`.
+- **Binary SHA-256 digests (`binaries.sha256`):**
+  - `treedb-pgwire-base` (`6316c779`): `8bf78ee8080b509eedc269eca2eb20dceccef79db550e245af0f85a81639ff0c`
+  - `treedb-pgwire-w46` (`4f0adf5b`): `89d3ee5bdf7bb595279f87b0b6d4d791311bb505505e11a10a9b6e48fffbb7af`
+  - `pgwire-pipeline-bench` (`d3f0c87e`): `9af5e56604bdd78b363c5623f7919d0a8c46a133b00bcfb67505dda7b9385486`
+- **Raw archive (untracked):** `results/wave46_4f0adf5b_host111/`.
+- **Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, `ambiguous_commits=0`.
+
+### 48a. Alternating Uninstrumented A/B (`base 6316c779` vs `w46 4f0adf5b`, `c=8192`) + `12s` Diag (`host111`)
+
+| Cell (`init` Denominator, Format) | TPS | `effB` | `Rej %` (4dp) | `tx` `p50 / p99 / p999` (ms) |
+|---|---:|---:|---:|---:|
+| `base_c1_b4096_r1` (`100M`, `json`) | 377,651.2 | 4,096.00 | `0.0000%` | 9.59 / 17.22 / 38.23 |
+| `w46_c1_b4096_r1` (`100M`, `json`) | **387,891.2** (`+2.71%`) | 4,096.00 | `0.0000%` | 9.24 / 18.59 / 46.17 |
+| `base_p32_b256_r1` (`100M`, `json`) | 702,343.3 | 244.60 | `0.0000%` | 10.41 / 31.74 / 84.34 |
+| `w46_p32_b256_r1` (`100M`, `json`) | 699,051.1 (`−0.47%`) | 245.51 | `0.0000%` | 10.30 / 35.71 / 88.39 |
+| `base_p64_b256` (`100M`, `json`) | 671,054.0 | 204.78 | `0.0000%` | 11.24 / 35.47 / 63.88 |
+| `w46_p64_b256` (`100M`, `json`) | 661,851.0 (`−1.37%`) | 204.63 | `0.0000%` | 11.39 / 34.87 / 71.34 |
+| `base_p16_b128` (`100M`, `json`) | 518,963.2 | 128.00 | `0.0000%` | 13.47 / 40.98 / 57.70 |
+| `w46_p16_b128` (`100M`, `json`) | **531,072.0** (`+2.33%`) | 128.00 | `0.0000%` | 13.22 / 40.59 / 56.16 |
+| `base_tv1_p32` (`100M`, `tv1`) | 316,042.5 | 246.77 | `0.0000%` | 21.78 / 101.64 / 580.57 |
+| `w46_tv1_p32` (`100M`, `tv1`) | **316,355.7** (`+0.10%`) | 247.13 | `0.0000%` | 22.64 / 59.50 / 373.16 |
+| `base_1m_or0` (`1M`, `json`, `or=0`) | 173,098.8 | 253.18 | `0.5856%` | 44.54 / 98.37 / 154.49 |
+| `w46_1m_or0` (`1M`, `json`, `or=0`) | 143,451.9 (`−17.13%`) | 251.05 | `0.5319%` | 44.84 / 261.49 / 1,116.07 |
+| `base_1m_or2` (`1M`, `json`, `or=2`) | 186,766.0 | 249.19 | `0.5699%` | 35.39 / 135.32 / 1,207.32 |
+| `w46_1m_or2` (`1M`, `json`, `or=2`) | **197,342.6** (`+5.66%`) | 249.36 | `0.5686%` | 37.92 / 137.03 / 336.77 |
+| `base_p32_b256_r2` (`100M`, `json`) | 591,436.5 | 247.21 | `0.0000%` | 12.48 / 43.75 / 57.31 |
+| `w46_p32_b256_r2` (`100M`, `json`) | 451,665.8 (`−23.63%`) | 246.53 | `0.0000%` | 12.45 / 91.34 / 851.14 |
+| `base_c1_b4096_r2` (`100M`, `json`) | 337,100.8 | 4,096.00 | `0.0000%` | 10.90 / 18.59 / 41.59 |
+| `w46_c1_b4096_r2` (`100M`, `json`) | **340,377.6** (`+0.97%`) | 4,096.00 | `0.0000%` | 10.80 / 19.25 / 41.74 |
+| `w46_p32_diag` (`100M`, `json`, `12s` pprof) | 544,733.2 | 246.48 | `0.0000%` | 12.23 / 56.40 / 528.65 |
+| `w46_c1_diag` (`100M`, `json`, `12s` pprof) | 340,992.0 | 4,096.00 | `0.0000%` | 10.75 / 19.23 / 49.29 |
+
+### 48b. Wave 46 `pprof` Proofs (vs Wave 45 `6316c779`, Exact `end - start` Deltas)
+
+- **`cowDeltaAdvanceFindSkip8Exact` (W46-1):** `c=1` `430ms (9.95%)` → **`0.00ms` (absent)**, replaced by `cowBulkAdvanceFindSuffix8` **`140ms (3.39%, −67.4%)`**; `p=32` `0.58s (1.80%)` → **`0.00s` (absent)**, replaced by `cowBulkAdvanceFindSuffix8` **`0.28s (0.85%, −51.7%)`**.
+- **`encoding/binary.bigEndian.Uint64`:** `c=1` `260ms (6.02%)` → **absent**; `p=32` `1.03s (3.20%)` → **`0.68s (2.07%, −34.0% CPU)`**.
+- **`cowReadWorkspace.codecWithDictionary` (W46-3):** `p=32` 5s `alloc_space` `112.35 MB (7.34%)` → **`0.00 MB` (absent)**; total `cowReadWorkspace` + `getCOWCodecBuf` `115.39 MB (7.53%)` → **`7.12 MB (0.38%, −93.8%)`**.
+- **`cowbtree.searchStringBytesWithSkip` (W46-2):** `p=32` `1.59s (4.94%)` → **`1.30s (3.96%, −18.2% CPU)`**; closure `searchStringBytesFrom.func1` `0.16s (0.50%)` → **`0.00s` (absent)**.
+- **`sql.prepareInsertDocsWithConstraintsAndMetaWithSlab` (W46-4):** `p=32` `0.81s (2.52%)` → **`0.70s (2.13%, −13.6% CPU)`**; `c=1` `0.38s (8.80%)` → `0.41s (9.93%)` (`appendDocCellJSON` `0.08s → 0.00s` and `resolveDocInsertRowIDInto` `0.03s → 0.00s` absent; `4.19 MB` remaining `alloc_space` on `c=1`).
+- **Real 5s `alloc_space` deltas (`end - start`):** `p=32` `1,531.58 MB` (W45) → `1,850.52 MB` (W46, driven by `cowBulkInitPayloadEncoder` `246.04 → 317.17 MB`, `allocCowDeltaEntrySlab` `186.47 → 277.36 MB`, and new `cowBuildBulkSuffix8WithSkip` `64.40 MB`, partially offset by `codecWithDictionary` `112.35 → 0.00 MB`); `c=1` `265.35 MB` → `269.48 MB` (`cowBuildBulkSuffix8WithSkip` `13.19 MB`).
+- **CPU saturation:** `p=32` `32.17s → 32.84s / 5s` (`6.43 → 6.57 / 16` cores); `c=1` `4.32s → 4.13s / 5s` (`0.86 → 0.83 / 16` cores).
+- **Next Wave 47 targets:** Pool `cowBulkInitPayloadEncoder` (`317.17 MB` `p=32` / `71.10 MB` `c=1`) and `cowBuildBulkSuffix8WithSkip` (`64.40 MB` `p=32` / `13.19 MB` `c=1`) scratch, investigate `sql.prepareInsertDocsWithConstraintsAndMetaWithSlab` remaining `4.19 MB` `c=1` alloc + `9.93%` flat CPU (`c=1`), and knock out `runtime.memclrNoHeapPointers` (`1.47s = 4.48%` `p=32`) + `allocCowDeltaEntrySlab` (`277.36 MB` `p=32`).

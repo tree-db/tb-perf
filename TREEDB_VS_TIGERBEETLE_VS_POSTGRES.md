@@ -489,6 +489,29 @@ Measured via alternating uninstrumented A/B runs comparing Wave 44 (`7dbb0fa2`) 
 - **Verified `pprof` wins (`w45_p32_diag` / `w45_c1_diag` vs Wave 44 `7dbb0fa2`):** `txnInFlightTable.delHash` `0.74s → 0.00s` (absent), `txnKeyVerTable.getHash` `0.53s → 0.00s` (absent), `txnKeyVerTable.updateExistingHash` `2.82% → 1.71%` (`−39.4%` share), `txnKeyVerTable.grow` `72.42 MB` → absent from top 8, `allocPooledBatchSlice` `0.23s → 0.00s` (absent), `clearAndPromotePooledBatchSliceWithPool` `1.29% → 0.65%` (`−49.6%` share), `cowDeltaAdvanceFindSkip8Exact` `14.69% → 9.95%` on `c=1` (`−32.3%` share; absent from top 15 on `p=32`), and real 5s `p=32` `alloc_space` delta (`end - start`) `2,294.94 → 1,531.58 MB` (`−33.3%`).
 - Full 20-cell table, microbenchmarks, thermal-drift caveat (`load1=4.15`, both engines dropped identically on R2), and deferred non-blocking `MEDIUM`/`P2`s (`#2536`) are archived in Section 47 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
 
+## Wave 46 (`host111` Alternating A/B, `tree-db/treedb@4f0adf5b`)
+
+Measured via alternating uninstrumented A/B runs comparing Wave 45 (`6316c779`) against merged Wave 46 `main` (`4f0adf5b`, 5 merged PRs: `W46-3` `#2553` `6cd0d3a5`, `W46-4` `#2554` `52421878`, `W46-2` `#2552` `7ae1a7b5`, `W46-1` `#2555` `a0bcda78`, `W46-5` `#2557` `4f0adf5b`; `main` CI `53225410659` **success**) on 16-core AMD `host111` (started warm at `load1=4.16`, `ENGINE = document`, durable local TCP, `-check-balances=true -guarded-rebase=true`, 100,000 accounts, Zipf `1.0`, `2s` warmup + `10s` test; `12s` diagnostic `pprof` runs separated). Note 3 unrelated query-spill commits (`#2518`, `#2520`, `#2475`) sit between `6316c779` and `6cd0d3a5`.
+
+**Correctness:** 20/20 cells passed `balance_ok=true`, `failed=0`, `batches_fail=0`, `conflict_40001=0`, `other=0`, and `ambiguous_commits=0`.
+
+| Workload (`host111`, `document`, Durable TCP, `bal_ok=true`, `10s`) | Format | `init` | Base (`6316c779`) | W46 (`4f0adf5b`) | Delta | Rej % (4dp) | `tx` `p99` Base → W46 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `values` `c=1, b=4096` (R1) | `json` | `100M` | 377,651.2 | **387,891.2** | **`+2.71%`** | `0.0000%` | 17.22 → 18.59 (`p50` 9.59 → **9.24**) |
+| `batcher` `p=32, b=256, c=8192` (R1) | `json` | `100M` | 702,343.3 | 699,051.1 | `−0.47%` | `0.0000%` | 31.74 → 35.71 (`p50` 10.41 → **10.30**) |
+| `batcher` `p=64, b=256, c=8192` | `json` | `100M` | 671,054.0 | 661,851.0 | `−1.37%` | `0.0000%` | 35.47 → **34.87** |
+| `batcher` `p=16, b=128, c=8192` | `json` | `100M` | 518,963.2 | **531,072.0** | **`+2.33%`** | `0.0000%` | 40.98 → **40.59** (`p999` 57.70 → **56.16**) |
+| `batcher` `p=32, b=256, c=8192` | `template-v1` | `100M` | 316,042.5 | **316,355.7** | `+0.10%` | `0.0000%` | 101.64 → **59.50** (`p999` 580.57 → **373.16**) |
+| `batcher` `p=32, b=256, c=8192` (`or=0`) | `json` | `1M` | 173,098.8 | 143,451.9 | `−17.13%` | `0.5319%` | 98.37 → 261.49 (`p999` 154.49 → 1,116.07) |
+| `batcher` `p=32, b=256, c=8192` (`or=2`) | `json` | `1M` | 186,766.0 | **197,342.6** | **`+5.66%`** | `0.5686%` | 135.32 → 137.03 (`p999` 1,207.32 → **336.77**) |
+| `batcher` `p=32, b=256, c=8192` (R2) | `json` | `100M` | 591,436.5 | 451,665.8* | `−23.63%` | `0.0000%` | 43.75 → 91.34 (`p999` 57.31 → 851.14) |
+| `values` `c=1, b=4096` (R2) | `json` | `100M` | 337,100.8 | **340,377.6** | `+0.97%` | `0.0000%` | 18.59 → 19.25 (`p50` 10.90 → **10.80**) |
+
+*\*Shared NVMe/thermal tail spike on warm `host111` (`load1=4.16`, `p50` unchanged `12.48 → 12.45 ms`, `p999 57.31 → 851.14 ms`); similar ~1s `p999` spikes appeared on both `w46_1m_or0` (`1,116.07 ms`) and `base_1m_or2` (`1,207.32 ms`).*
+
+- **Verified `pprof` wins (`w46_p32_diag` / `w46_c1_diag` vs Wave 45 `6316c779`):** `cowDeltaAdvanceFindSkip8Exact` `430ms (9.95%) → 0.00ms` (absent) on `c=1` and `0.58s (1.80%) → 0.00s` (absent) on `p=32`, replaced by `cowBulkAdvanceFindSuffix8` (`140ms = 3.39%` `c=1`, `0.28s = 0.85%` `p=32`); `bigEndian.Uint64` `6.02% → absent` on `c=1` and `1.03s → 0.68s` (`−34.0%` CPU) on `p=32`; `cowReadWorkspace.codecWithDictionary` `112.35 MB → 0.00 MB` (absent; total `cowReadWorkspace` + `getCOWCodecBuf` `115.39 → 7.12 MB`, **`−93.8%`**); `cowbtree.searchStringBytesWithSkip` `1.59s → 1.30s` (`−18.2%` CPU) with `searchStringBytesFrom.func1` `0.16s → 0.00s` (absent); `sql.prepareInsertDocsWithConstraintsAndMetaWithSlab` `0.81s → 0.70s` (`−13.6%` CPU) on `p=32` (`appendDocCellJSON` `0.08s → 0.00s` and `resolveDocInsertRowIDInto` `0.03s → 0.00s` on `c=1`). Real 5s `alloc_space` deltas (`end - start`): `p=32` `1,531.58 → 1,850.52 MB` (`cowBuildBulkSuffix8WithSkip` adds `64.40 MB` alongside `cowBulkInitPayloadEncoder` `317.17 MB` and `allocCowDeltaEntrySlab` `277.36 MB`), `c=1` `265.35 → 269.48 MB` (`cowBuildBulkSuffix8WithSkip` `13.19 MB`).
+- Full 20-cell table, binary SHA-256 digests, and deferred non-blocking `MEDIUM`/`P2`s (`#2556`) are archived in Section 48 of [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).
+
 ---
 
 *Maintenance convention: on each new verification wave, update the numbers in this file in place and append the detailed wave dump to [`docs/history/WAVE_LOG.md`](docs/history/WAVE_LOG.md).*
